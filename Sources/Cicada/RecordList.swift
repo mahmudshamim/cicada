@@ -65,7 +65,8 @@ enum RecordList {
         guard p.count == 2, p[0] != p[1] else { return nil }
         func name(_ c: String) -> String {
             let names = ["en": L("英语"), "ja": L("日语"), "zh-CN": L("中文"), "zh-TW": L("繁中"), "ko": L("韩语"),
-                         "es": L("西语"), "fr": L("法语"), "de": L("德语"), "pt": L("葡语")]
+                         "es": L("西语"), "fr": L("法语"), "de": L("德语"), "pt": L("葡语"),
+                         "bn": L("孟加拉语")]
             guard let n = names[c] else { return c.uppercased() }
             guard short else { return n }
             return uiIsChinese ? String(n.prefix(1)) : c == "zh-TW" ? "ZH-TW" : String(c.prefix(2)).uppercased()

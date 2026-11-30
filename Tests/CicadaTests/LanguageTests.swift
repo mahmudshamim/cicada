@@ -78,6 +78,9 @@ import Testing
         #expect(speakLocale(forLanguage: "zh-TW") == "zh-CN")
         #expect(speakLocale(forLanguage: "ja") == "ja-JP")
         #expect(speakLocale(forLanguage: "it") == "en-US")
+        #expect(speakLocale(forLanguage: "bn") == "bn-IN")
+        #expect(translationCode(forSystemLanguage: "bn-BD") == "bn")
+        #expect(targetName("bn") == "বাংলা")
     }
 
     @Test func likelyLanguagesPutLastThenSystemThenEnglish() {

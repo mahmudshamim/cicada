@@ -1,5 +1,22 @@
 [
   {
+    "version": "1.12.0",
+    "date": null,
+    "title": "支持孟加拉语",
+    "summary": "Mac 上可以听懂和说孟加拉语。",
+    "image": null,
+    "items": [
+      {
+        "kind": "new",
+        "platforms": [
+          "mac"
+        ],
+        "title": "Mac 上可以选孟加拉语（বাংলা）：听对方说孟加拉语，或把会议翻成孟加拉语，同声传译也能说孟加拉语。",
+        "text": "在 设置 › 语言 和语言菜单里选 বাংলা。macOS 26 上在本机听写（第一次用时下载语音模型），翻译走 Google 或你的 AI 服务。"
+      }
+    ]
+  },
+  {
     "version": "1.11.0",
     "date": "2026-11-29",
     "title": "iPhone 版公开测试，Mac 版通过公证",

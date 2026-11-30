@@ -70,7 +70,7 @@ enum CloudHearing {
         guard !o.isEmpty, o.contains(where: { $0.isLetter || $0.isNumber }), !isNoise(o, seconds: seconds) else { return nil }
         let names = ["chinese": "zh-CN", "mandarin": "zh-CN", "cantonese": "zh-CN", "english": "en", "japanese": "ja",
                      "korean": "ko", "french": "fr", "german": "de", "spanish": "es", "portuguese": "pt", "russian": "ru",
-                     "italian": "it"]
+                     "italian": "it", "bengali": "bn", "bangla": "bn"]
         var code: String
         if let r = reported?.trimmingCharacters(in: .whitespaces).lowercased(), let named = names[r] {
             code = named

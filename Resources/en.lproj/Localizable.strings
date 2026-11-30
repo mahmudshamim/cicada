@@ -753,6 +753,7 @@
 "法语" = "French";
 "德语" = "German";
 "葡语" = "Portuguese";
+"孟加拉语" = "Bengali";
 
 /* RecordTitle */
 "回车保存，Esc 取消" = "Return to save, Esc to cancel";
