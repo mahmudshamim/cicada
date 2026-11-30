@@ -471,7 +471,7 @@ final class AppModel: ObservableObject {
     // MARK: System microphone
 
     var wantsSystemMic: Bool {
-        settings.speakEnabled && settings.autoSystemMic && !settings.listensToRoom && virtualMic != nil
+        settings.speakEnabled && settings.autoSystemMic && !settings.listensToRoom && virtualMic != nil && listen.isRunning
     }
 
     func refreshSystemMic() {
@@ -666,6 +666,7 @@ final class AppModel: ObservableObject {
         } else {
             store.end()
         }
+        if settings.speakEnabled { applySystemMic() }
         refresh()
     }
 
@@ -689,6 +690,7 @@ final class AppModel: ObservableObject {
         notes.finish()
         if let ended { folderExport.ended(ended) }
         overlay.hide()
+        if settings.speakEnabled { applySystemMic() }
         refresh()
         updates.notifyIfDue()
     }

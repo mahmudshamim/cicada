@@ -839,7 +839,7 @@
 "按住说话，松开后约 1 秒，对方听到译文" = "Hold to talk; about 1 s after you let go, they hear the translation";
 "按住说话，松开后约 3 秒，对方听到译文" = "Hold to talk; about 3 s after you let go, they hear the translation";
 "试一句" = "Try it";
-"打开时把系统麦克风换成 %@" = "Switch the system mic to %@ while on";
+"开始听时把系统麦克风换成 %@" = "Switch the system mic to %@ while listening";
 "%@听你说话用" = "%@ listens through";
 "译文送到" = "Send the translation to";
 "只给线上的人听，不从扬声器放" = "Only people online hear it, never the speakers";
@@ -1079,7 +1079,7 @@
 "桌边的人说话也会记下" = "People at the table are recorded too";
 "关着 · 只听电脑声音" = "Off · Mac audio only";
 "译文从扬声器念出来" = "Translations are read out from the speakers";
-"系统麦克风换成 %@" = "System mic switches to %@";
+"开始听时系统麦克风换成 %@" = "While listening, the system mic switches to %@";
 "译文送进 %@" = "Translations go into %@";
 "先装好虚拟麦克风，对方才听得到" = "Install the virtual mic first so others can hear";
 "打开：%@，按住 %@ 说话\n关掉：全部还原" = "On: %@; hold %@ to talk\nOff: everything goes back";

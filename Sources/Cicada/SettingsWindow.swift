@@ -628,7 +628,7 @@ struct SettingsView: View {
         let chosen = inputs.first { $0.uid == settings.speakMic }?.name
         let auto = model.systemMic.recordingDevice?.name
         return group(L("麦克风")) {
-            SettingsRow(title: L("打开时把系统麦克风换成 \(virtual)")) {
+            SettingsRow(title: L("开始听时把系统麦克风换成 \(virtual)")) {
                 Toggle("自动切换系统麦克风", isOn: Binding(get: { settings.autoSystemMic }, set: { model.setAutoSystemMic($0) }))
                     .toggleStyle(.switch).labelsHidden().controlSize(.small).tint(Palette.ink)
             }

@@ -485,7 +485,7 @@ extension MenuPanelView {
     private var speakMicLine: String {
         if settings.listensToRoom { return L("译文从扬声器念出来") }
         guard let mic = model.virtualMic?.name else { return L("先装好虚拟麦克风，对方才听得到") }
-        return settings.autoSystemMic ? L("系统麦克风换成 \(mic)") : L("译文送进 \(mic)")
+        return settings.autoSystemMic ? L("开始听时系统麦克风换成 \(mic)") : L("译文送进 \(mic)")
     }
 
     private var speakHelp: String {
