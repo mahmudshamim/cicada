@@ -271,3 +271,37 @@ final class RightOptionKey {
         }
     }
 }
+
+/// The talk key, held or tapped: hold it and it speaks until you let go, as always; tap it and it
+/// keeps listening with your hands free until the next tap sends it. Pure, so it's tested.
+struct TalkLatch {
+    enum Action: Equatable { case begin, end, none }
+    /// Shorter than this is a tap: nobody says a sentence in a third of a second.
+    static let tap: TimeInterval = 0.35
+
+    private(set) var latched = false
+    private var downAt: Date?
+    private var stopping = false
+
+    mutating func down(at now: Date = Date()) -> Action {
+        // A tap while latched ends the sentence; wait for the key to come up to send it.
+        if latched { stopping = true; return .none }
+        downAt = now
+        return .begin
+    }
+
+    mutating func up(at now: Date = Date()) -> Action {
+        if stopping { reset(); return .end }
+        guard let downAt else { return .none }
+        self.downAt = nil
+        if now.timeIntervalSince(downAt) < Self.tap { latched = true; return .none }
+        return .end
+    }
+
+    /// Listening ended some other way (cancelled, a chord, too long): the next press starts afresh.
+    mutating func reset() {
+        latched = false
+        stopping = false
+        downAt = nil
+    }
+}

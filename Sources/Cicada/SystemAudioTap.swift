@@ -47,7 +47,47 @@ enum SystemAudioAccess: Equatable {
     }
 }
 
+/// How loud the Mac's own sound is played back while the tap replays it (`SystemAudioTap.replay`).
+/// The main thread sets `target`; the audio thread glides to it, so a dip under 读出译文 never clicks.
+final class ReplayLevel: @unchecked Sendable {
+    /// target, current gain, and the loudest sample in and out since `takePeaks` (debug).
+    private let pointer = UnsafeMutablePointer<Float>.allocate(capacity: 4)
+    init() { pointer[0] = 1; pointer[1] = 1; pointer[2] = 0; pointer[3] = 0 }
+    /// Audio thread: the loudest sample captured and played back this buffer.
+    func note(input: Float, output: Float) {
+        if input > pointer[2] { pointer[2] = input }
+        if output > pointer[3] { pointer[3] = output }
+    }
+    /// Debug (`replayState`): the gain now and the loudest samples since the last call.
+    func takePeaks() -> (gain: Float, input: Float, output: Float) {
+        defer { pointer[2] = 0; pointer[3] = 0 }
+        return (pointer[1], pointer[2], pointer[3])
+    }
+    deinit { pointer.deallocate() }
+    /// 1 is the sound as it was; 0 silent.
+    var target: Float {
+        get { pointer[0] }
+        set { pointer[0] = max(0, min(1, newValue)) }
+    }
+    /// Audio thread only: `count` samples of gain, from where the last buffer ended toward `target`
+    /// at full scale per `seconds`.
+    func ramp(into gains: UnsafeMutablePointer<Float>, count: Int, rate: Double, seconds: Double = 0.25) {
+        let step = Float(1 / max(1, rate * seconds))
+        var now = pointer[1]
+        let goal = pointer[0]
+        for i in 0..<count {
+            if now < goal { now = min(goal, now + step) } else if now > goal { now = max(goal, now - step) }
+            gains[i] = now
+        }
+        pointer[1] = now
+    }
+}
+
 final class SystemAudioTap {
+    /// 读出译文 with the original lowered: the tap mutes what the Mac plays while it is read, and this
+    /// unit plays it back on the same device at `replay.target`. Muted only *while tapped*: when the
+    /// tap stops (or Cicada quits or crashes) the Mac's sound goes straight out again. nil: a plain tap.
+    var replay: ReplayLevel?
     /// Called on the real-time audio thread. Must not block.
     var onAudio: ((AVAudioPCMBuffer) -> Void)?
     /// Called on the main queue when the output device changes its sample rate. A Bluetooth headset
@@ -67,6 +107,10 @@ final class SystemAudioTap {
     private var clientFormat: AVAudioFormat?
     private var monoFormat: AVAudioFormat?
     private var renderBuffer: AVAudioPCMBuffer?
+    /// Frames of `renderBuffer` the last input render filled, for the replay.
+    private var renderedFrames: UInt32 = 0
+    private var replayRate: Double = 48_000
+    private var gains: UnsafeMutablePointer<Float>?
 
     static func defaultOutputDevice() -> AudioObjectID? {
         var device = AudioObjectID(kAudioObjectUnknown)
@@ -149,6 +193,7 @@ final class SystemAudioTap {
         let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: Self.ownProcessObject().map { [$0] } ?? [])
         desc.name = "Cicada"
         desc.isPrivate = true
+        if replay != nil { desc.muteBehavior = .mutedWhenTapped }
 
         var tap = AudioObjectID(kAudioObjectUnknown)
         var status = AudioHardwareCreateProcessTap(desc, &tap)
@@ -189,9 +234,10 @@ final class SystemAudioTap {
         guard status == noErr, let unit else { throw fail(Int(status), L("无法创建音频单元（\(status)）")) }
         audioUnit = unit
 
-        var disableOutput: UInt32 = 0
+        // The output side only plays the replay; otherwise it stays off.
+        var enableOutput: UInt32 = replay != nil ? 1 : 0
         AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
-                             &disableOutput, UInt32(MemoryLayout<UInt32>.size))
+                             &enableOutput, UInt32(MemoryLayout<UInt32>.size))
         var enableInput: UInt32 = 1
         AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1,
                              &enableInput, UInt32(MemoryLayout<UInt32>.size))
@@ -245,6 +291,31 @@ final class SystemAudioTap {
             debugLog("audio tap: output device has \(mics) input channels, reading the tap from channel \(mics) (\(status))")
         }
 
+        if replay != nil {
+            // The replay goes out at the device's own rate: input and output run on one clock, a
+            // buffer in for a buffer out, so nothing drifts and the delay is one I/O cycle.
+            var out = asbd
+            out.mSampleRate = samplesRate
+            replayRate = samplesRate
+            gains = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+            status = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+                                          &out, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+            var play = AURenderCallbackStruct(
+                inputProc: { refCon, _, _, _, frames, data in
+                    let tap = Unmanaged<SystemAudioTap>.fromOpaque(refCon).takeUnretainedValue()
+                    return tap.play(frames: frames, into: data)
+                },
+                inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+            )
+            if status == noErr {
+                status = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                              &play, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+            }
+            // Without a replay the Mac would stay muted: refuse, and the caller starts a plain tap.
+            guard status == noErr else { throw fail(Int(status), "replay setup failed (\(status))") }
+            debugLog("audio tap: replaying the Mac's sound at \(Int(samplesRate)) Hz (original under 读出译文)")
+        }
+
         var callback = AURenderCallbackStruct(
             inputProc: { refCon, _, timestamp, bus, frames, _ in
                 let tap = Unmanaged<SystemAudioTap>.fromOpaque(refCon).takeUnretainedValue()
@@ -286,7 +357,8 @@ final class SystemAudioTap {
         pcm.frameLength = frames
         var flags = AudioUnitRenderActionFlags()
         let status = AudioUnitRender(unit, &flags, timestamp, bus, frames, pcm.mutableAudioBufferList)
-        guard status == noErr else { return status }
+        guard status == noErr else { renderedFrames = 0; return status }
+        renderedFrames = frames
 
         guard let monoFormat, let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: frames),
               let src = pcm.floatChannelData, let dst = mono.floatChannelData else {
@@ -302,6 +374,32 @@ final class SystemAudioTap {
             memcpy(dst[0], src[0], n * MemoryLayout<Float>.size)
         }
         onAudio?(mono)
+        return noErr
+    }
+
+    /// The output side of the replay: what the input side just captured, at `replay`'s level.
+    private func play(frames: UInt32, into data: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
+        guard let data else { return noErr }
+        let out = UnsafeMutableAudioBufferListPointer(data)
+        let n = Int(frames)
+        guard let replay, let gains, n <= 8192, let pcm = renderBuffer, let src = pcm.floatChannelData else {
+            for b in out { if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) } }
+            return noErr
+        }
+        let have = min(n, Int(renderedFrames))
+        replay.ramp(into: gains, count: n, rate: replayRate)
+        let channels = Int(pcm.format.channelCount)
+        var peakIn: Float = 0, peakOut: Float = 0
+        for (c, b) in out.enumerated() {
+            guard let p = b.mData?.assumingMemoryBound(to: Float.self) else { continue }
+            let s = src[min(c, channels - 1)]
+            for i in 0..<have {
+                p[i] = s[i] * gains[i]
+                peakIn = max(peakIn, abs(s[i])); peakOut = max(peakOut, abs(p[i]))
+            }
+            for i in have..<n { p[i] = 0 }
+        }
+        replay.note(input: peakIn, output: peakOut)
         return noErr
     }
 
@@ -328,6 +426,9 @@ final class SystemAudioTap {
         clientFormat = nil
         monoFormat = nil
         renderBuffer = nil
+        renderedFrames = 0
+        gains?.deallocate()
+        gains = nil
     }
 
     deinit { stop() }

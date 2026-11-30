@@ -118,20 +118,26 @@ struct PillMenu: View {
     let value: String
     let options: [(id: String, title: String)]
     let onPick: (String) -> Void
+    @State private var open = false
     var body: some View {
-        Menu {
-            ForEach(options, id: \.id) { o in Button(o.title) { onPick(o.id) } }
-        } label: {
+        // A popover with search (`ChoicePopover`), like the panel's language rows.
+        Button { open.toggle() } label: {
             HStack(spacing: 6) {
                 Text(value).font(.system(size: 13)).foregroundStyle(Palette.ink).lineLimit(1)
                 Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Palette.secondary)
             }
             .padding(.horizontal, 10).frame(height: 28)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Palette.ground))
+            .background(RoundedRectangle(cornerRadius: 7).fill(open ? Palette.line : Palette.ground))
             .contentShape(Rectangle())
         }
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .buttonStyle(.plain).fixedSize()
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            ChoicePopover(sections: [(nil, options)], current: value) { id in
+                open = false
+                onPick(id)
+            }
+        }
     }
 }
 
@@ -512,6 +518,14 @@ struct SettingsView: View {
                     Toggle("不用按键", isOn: $settings.speakHandsFree)
                         .toggleStyle(.switch).labelsHidden().controlSize(.small).tint(Palette.ink)
                 }
+                // Only 实时语音翻译 (Gemini Live) answers a piece fast enough to send it mid-press.
+                SettingsRow(title: L("停顿就说出去"),
+                            detail: settings.liveVoice && model.liveAvailable ? L("按住说话时，每停顿一下就把这段说出去，不用等松开")
+                                : L("打开实时语音翻译后可用")) {
+                    Toggle("停顿就说出去", isOn: $settings.liveCutAtPauses)
+                        .toggleStyle(.switch).labelsHidden().controlSize(.small).tint(Palette.ink)
+                        .disabled(!(settings.liveVoice && model.liveAvailable))
+                }
                 SettingsRow(title: L("说\(settings.speakFromLang.name)，对方听到")) {
                     PillMenu(value: settings.speakTo == "room" ? L("跟随对方（\(targetName(model.speak.targetCode))）") : targetName(settings.speakTo),
                              options: [("room", L("跟随对方"))] + targetLanguages.map { ($0.code, $0.name) }) {
@@ -662,7 +676,7 @@ struct SettingsView: View {
         let chosen = inputs.first { $0.uid == settings.speakMic }?.name
         let auto = model.systemMic.recordingDevice?.name
         return group(L("麦克风")) {
-            SettingsRow(title: L("打开时把系统麦克风换成 \(virtual)")) {
+            SettingsRow(title: L("开始听时把系统麦克风换成 \(virtual)")) {
                 Toggle("自动切换系统麦克风", isOn: Binding(get: { settings.autoSystemMic }, set: { model.setAutoSystemMic($0) }))
                     .toggleStyle(.switch).labelsHidden().controlSize(.small).tint(Palette.ink)
             }
@@ -729,6 +743,10 @@ struct SettingsView: View {
             SettingsCard {
                 SettingsRow(title: L("保存会议录音"), detail: L("只存在这台 Mac 上")) {
                     Toggle("保存会议录音", isOn: $settings.recordAudio)
+                        .toggleStyle(.switch).labelsHidden().controlSize(.small).tint(Palette.ink)
+                }
+                SettingsRow(title: L("打开 App 就开始听"), detail: L("只听电脑声音，有人说话才记录；关掉后点面板顶部开关")) {
+                    Toggle("打开 App 就开始听", isOn: $settings.listenAtLaunch)
                         .toggleStyle(.switch).labelsHidden().controlSize(.small).tint(Palette.ink)
                 }
                 SettingsRow(title: L("开始听时打开麦克风"), detail: L("关掉后只听电脑声音；开会时再手动打开")) {

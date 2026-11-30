@@ -85,6 +85,21 @@ final class SpeakEngine {
     var translate: ((_ text: String, _ from: String, _ to: String, _ trace: TranslateTrace) async -> String?)?
     /// The press as a WAV → (what was said, translation); nil when Ming is unavailable or its reply is unusable.
     var interpret: ((_ wav: Data, _ from: String, _ to: String, _ trace: TranslateTrace) async -> (original: String, translation: String)?)?
+    /// 实时语音翻译: the press interpreted speech to speech, as 24 kHz PCM, nil when it is off. The
+    /// stream only yields audio the app has checked is in `to`'s language; it throws or ends empty
+    /// otherwise, and the sentence then goes the usual way (written, translated, voiced).
+    var liveInterpret: ((_ wav: Data, _ from: String, _ to: String) -> AsyncThrowingStream<Data, Error>?)?
+    /// 实时语音翻译 hears the press while it is said: when it starts (from, to), each piece of its
+    /// 16 kHz mono 16-bit audio as it comes (on the mic's queue), when the key is let go, and when
+    /// it is cancelled. The sentence it answers is taken up by `liveInterpret` after the checks.
+    var onPressBegan: ((_ from: String, _ to: String) -> Void)?
+    nonisolated(unsafe) var pressAudioSink: ((Data) -> Void)?
+    var onPressReleased: (() -> Void)?
+    var onPressCancelled: (() -> Void)?
+    /// The press is over and its mic closed (a moment after the key came up).
+    var onPressDone: (() -> Void)?
+    /// 停顿就说出去: the press's reply already going into the call while the key is held.
+    private var earlyLive: Task<Bool, Never>?
     /// Diagnostics: key released → transcript → translation → voice finished.
     var onTiming: ((SentenceTiming) -> Void)?
     /// Key released → the first sound of the translation went out, for every real press.
@@ -480,6 +495,7 @@ final class SpeakEngine {
             return
         }
         debugLog("speak: press began")
+        onPressBegan?(settings.speakFromLang.code, targetCode)
         pressStarted = Date()
         pressHandsFree = false
         phase = .listening
@@ -493,17 +509,20 @@ final class SpeakEngine {
         stopMic()
         if let input = utterance?.input { Task { await input.cancel() } }
         utterance = nil
+        earlyLive = nil
         micQueue.sync { pressSamples = [] }
         finals = []
         volatile = ""
         phase = .idle
         onLive?(.idle, "", "")
+        onPressCancelled?()
         debugLog("speak: press cancelled (chord)")
     }
 
     func pressEnded() {
         guard phase == .listening else { return }
         debugLog("speak: press ended")
+        onPressReleased?()
         releasedAt = Date()
         // Keep the mic open a moment so the last syllable isn't cut off.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -539,6 +558,7 @@ final class SpeakEngine {
         pressHandsFree = false
         phase = .listening
         onLive?(.listening, "", "")
+        onPressBegan?(settings.speakFromLang.code, targetCode)
         let conv = PCMConverter()
         for buf in buffers {
             if let c = conv.convert(buf, to: format) {
@@ -548,6 +568,7 @@ final class SpeakEngine {
             let seconds = Double(buf.frameLength) / buf.format.sampleRate
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         }
+        onPressReleased?()
         releasedAt = Date()
         finishUtterance()
         return true
@@ -635,6 +656,9 @@ final class SpeakEngine {
         guard pressSamples.count < Self.pressLimit,
               let c = pressConverter.convert(buffer, to: Self.pressFormat), let p = c.int16ChannelData else { return }
         pressSamples.append(contentsOf: UnsafeBufferPointer(start: p[0], count: Int(c.frameLength)))
+        if let sink = pressAudioSink {
+            sink(Data(bytes: p[0], count: Int(c.frameLength) * MemoryLayout<Int16>.size))
+        }
     }
 
     /// The press as a WAV file in memory (44-byte RIFF header + little-endian samples), and whether
@@ -676,8 +700,19 @@ final class SpeakEngine {
         }
     }
 
+    /// 停顿就说出去: the live reply (checked to be in the other side's language) goes into the call
+    /// now, while the key is still held. False when the press is already over: the stream is then
+    /// taken up by `liveInterpret` as usual.
+    func playDuringPress(_ stream: AsyncThrowingStream<Data, Error>) -> Bool {
+        guard phase == .listening, probe == nil, earlyLive == nil, let device = outputDevice() else { return false }
+        debugLog("speak: live, a piece goes out while the key is held")
+        earlyLive = Task { await speakStream(stream, device: device) }
+        return true
+    }
+
     private func finishUtterance() {
         stopMic()
+        onPressDone?()
         phase = .translating
         let probe = self.probe
         self.probe = nil
@@ -687,6 +722,22 @@ final class SpeakEngine {
         let released = releasedAt ?? Date()
         releasedAt = nil
         let (wav, spoken, voiced) = takePressWAV()
+        // 停顿就说出去 already sends this press: wait for its last piece, nothing else goes out.
+        if let early = earlyLive {
+            earlyLive = nil
+            phase = .speaking
+            onLive?(.speaking, currentText, "")
+            Task {
+                _ = await u.text.value
+                finals = []
+                volatile = ""
+                _ = await early.value
+                debugLog("speak: live, every piece of the press out")
+                if phase == .speaking { phase = .idle }
+                onLive?(.idle, "", "")
+            }
+            return
+        }
         probe?.released = released
         // A press too quiet for PressSpeech: nobody spoke (Ming would hear 嗯 in the room's hush and
         // the meeting "Hmm."), or a voice from across the desk under a line the meeting's leftover
@@ -774,6 +825,22 @@ final class SpeakEngine {
                 return
             }
             onLive?(.translating, text, "")
+            // 实时语音翻译 first: its voice goes out as it comes, about a second after the press.
+            if probe == nil, let wav, outputDevice() != nil, let stream = liveInterpret?(wav, from, to) {
+                phase = .speaking
+                onLive?(.speaking, text, "")
+                let asked = Date()
+                if await speakStream(stream, device: outputDevice()) {
+                    debugLog(String(format: "speak: live, first audio %.2f s after release", (firstAudioAt ?? asked).timeIntervalSince(released)))
+                    if let first = firstAudioAt { onLatency?(first.timeIntervalSince(released)) }
+                    if phase == .speaking { phase = .idle }
+                    onLive?(.idle, "", "")
+                    return
+                }
+                debugLog("speak: live gave nothing it could send, translating the usual way")
+                phase = .translating
+                onLive?(.translating, text, "")
+            }
             // Never speak the untranslated original into the room: if translation
             // fails, say so on the bar and send nothing.
             let result: String?

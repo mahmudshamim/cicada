@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor final class MainToolbar: NSObject, NSToolbarDelegate {
     static let pill = NSToolbarItem.Identifier("cicada.pill")
     static let settings = NSToolbarItem.Identifier("cicada.settings")
+    static let languages = NSToolbarItem.Identifier("cicada.languages")
     let model: AppModel
 
     init(model: AppModel) { self.model = model }
@@ -20,7 +21,7 @@ import SwiftUI
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, Self.pill, .flexibleSpace, Self.settings]
+        [.flexibleSpace, Self.pill, Self.languages, .flexibleSpace, Self.settings]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -34,6 +35,9 @@ import SwiftUI
         if id == Self.pill {
             root = AnyView(ListenPill(model: model, store: model.store))
             item.label = L("开始听")
+        } else if id == Self.languages {
+            root = AnyView(LanguageChip(model: model, settings: model.settings))
+            item.label = L("语言")
         } else {
             root = AnyView(
                 Button { [model] in model.openSettings() } label: {
@@ -80,23 +84,26 @@ struct ListenPill: View {
         .frame(width: 420)
     }
 
+    @State private var idleHover = false
+
+    /// A button that reads as one: raised, light, a play mark in the accent, the logo leading it.
+    /// Listening turns into the ink pill that breathes, meters and counts.
     private var idle: some View {
         Button { model.setRunning(true) } label: {
             HStack(spacing: 9) {
-                // In colour while idle too: the white pill against the ink one already tells off from on.
                 BrandMark(size: 22)
-                Text(L("知了")).font(.system(size: 13, weight: .heavy)).foregroundStyle(Palette.ink)
-                Rectangle().fill(Palette.line).frame(width: 1, height: 14)
+                Image(systemName: "play.fill").font(.system(size: 11, weight: .bold)).foregroundStyle(Palette.accent)
                 Text(model.autoEnded ? L("会议已自动结束") : L("开始听"))
                     .font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
-                Text("⌘R").font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                Text("⌘R").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.tertiary)
             }
-            .padding(.leading, 6).padding(.trailing, 12).frame(height: 32)
-            .background(Capsule().fill(Color.white))
-            .overlay(Capsule().stroke(Palette.line, lineWidth: 1))
+            .padding(.leading, 6).padding(.trailing, 16).frame(height: 34)
+            .background(RaisedCapsule(dark: false, hover: idleHover))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .onHover { idleHover = $0 }
+        .help(L("开始听"))
         .accessibilityLabel(L("开始听"))
     }
 
@@ -260,5 +267,118 @@ struct LevelMeter: View {
             levels = Array((levels + [v]).suffix(bars))
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// Beside the listening pill, both directions of the call: what they say and what you hear
+/// ("English → বাংলা"), and what you say and what they hear ("বাংলা → English"). One click changes
+/// any of the four, without going through the panel or Settings.
+struct LanguageChip: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var settings: AppSettings
+    @State private var open = false
+    @State private var chipHover = false
+
+    private var heard: String {
+        if case .fixed(let l) = settings.sourceMode { return l.name }
+        return model.listen.activeLang?.name ?? L("自动识别")
+    }
+    private var hear: String { targetName(model.listen.resolvedTarget) }
+    private var theyHear: String { targetName(model.speak.targetCode) }
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            HStack(spacing: 10) {
+                direction("headphones", heard, hear)
+                Rectangle().fill(Palette.line).frame(width: 1, height: 14)
+                direction("person.wave.2", settings.speakFromLang.name, theyHear)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundStyle(Palette.tertiary)
+            }
+            .font(.system(size: 12, weight: .semibold)).lineLimit(1)
+            .padding(.horizontal, 14).frame(height: 32)
+            .background(RaisedCapsule(dark: false, hover: open || chipHover))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { chipHover = $0 }
+        .help(L("对方说什么你听到什么，你说什么对方听到什么"))
+        .popover(isPresented: $open, arrowEdge: .bottom) { choices }
+    }
+
+    /// The four choices the chip opens, in its two directions.
+    var choices: some View {
+            VStack(alignment: .leading, spacing: 14) {
+                group("headphones", L("你听到")) {
+                    ChoiceRow(label: L("对方说"), value: heard, badge: settings.sourceMode == .auto ? L("自动识别") : nil,
+                              options: [("auto", L("自动识别"))] + sourceLanguages.map { ($0.locale, $0.name) }) {
+                        model.sourceSelection = $0
+                    }
+                    ChoiceRow(label: L("你听到"), value: hear,
+                              badge: settings.target == "system" ? L("跟随系统") : nil,
+                              options: [("system", L("跟随系统"))] + targetLanguages.map { ($0.code, $0.name) }) {
+                        model.targetSelection = $0
+                    }
+                }
+                group("person.wave.2", L("对方听到")) {
+                    ChoiceRow(label: L("我说"), value: settings.speakFromLang.name,
+                              options: sourceLanguages.map { ($0.locale, $0.name) }) {
+                        settings.speakFrom = $0
+                        model.speakFromChanged()
+                    }
+                    ChoiceRow(label: L("对方听到"), value: theyHear,
+                              badge: settings.speakTo == "room" ? L("跟随对方") : nil,
+                              options: [("room", L("跟随对方"))] + targetLanguages.map { ($0.code, $0.name) }) {
+                        settings.speakTo = $0
+                        model.objectWillChange.send()
+                    }
+                }
+            }
+            .padding(14)
+            .frame(width: 340)
+    }
+
+    private func direction(_ icon: String, _ from: String, _ to: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.tertiary)
+            Text(from).foregroundStyle(Palette.ink)
+            Image(systemName: "arrow.right").font(.system(size: 9, weight: .bold)).foregroundStyle(Palette.accent)
+            Text(to).foregroundStyle(Palette.ink)
+        }
+    }
+
+    private func group<C: View>(_ icon: String, _ title: String, @ViewBuilder _ rows: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 11, weight: .semibold))
+                Text(title).font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(Palette.secondary)
+            rows()
+        }
+    }
+}
+
+/// The soft, raised capsule the start buttons and the language chip sit on: a gentle top-to-bottom
+/// gradient, a light rim along the top edge, a white ring around (the dark one), and a soft shadow
+/// under it. Pressed or hovered, it settles a little.
+struct RaisedCapsule: View {
+    var dark: Bool
+    var hover = false
+
+    var body: some View {
+        let top = dark ? Color(red: 0.24, green: 0.25, blue: 0.28) : Color.white
+        let bottom = dark ? Color(red: 0.09, green: 0.10, blue: 0.12) : Color(red: 0.89, green: 0.90, blue: 0.92)
+        Capsule()
+            .fill(LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom))
+            .brightness(hover ? (dark ? 0.06 : -0.02) : 0)
+            // Light catching the upper edge.
+            .overlay(Capsule().inset(by: 1).stroke(
+                LinearGradient(colors: [Color.white.opacity(dark ? 0.28 : 0.9), .clear], startPoint: .top, endPoint: .center),
+                lineWidth: 1))
+            // The ring that lifts it off the page.
+            // A clear edge on the light one too: the page around it is nearly as light.
+            .overlay(Capsule().stroke(dark ? Color.white : Color(red: 0.78, green: 0.79, blue: 0.82), lineWidth: dark ? 2 : 1))
+            .shadow(color: Palette.ink.opacity(dark ? 0.28 : 0.14), radius: hover ? 5 : 9, y: hover ? 2 : 4)
     }
 }

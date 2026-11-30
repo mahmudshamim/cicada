@@ -41,6 +41,13 @@ final class ListenEngine {
     /// A finished sentence; `secondsAgo` ≈ how long ago it started.
     var onFinal: ((Segment, _ secondsAgo: Double) -> Void)?
     var onTranslated: ((_ segmentID: Int, _ translation: String) -> Void)?
+    /// Each finished sentence's audio (16 kHz mono) as soon as it is cut, before its language is
+    /// confirmed: 实时语音翻译 interprets it. Only while `wantsSpeech`.
+    var onSpeech: ((_ segmentID: Int, _ samples: [Float], _ sourceCode: String) -> Void)?
+    /// Keep the audio `onSpeech` needs even without 说话人识别.
+    var wantsSpeech = false {
+        didSet { if wantsSpeech != oldValue { router.setVoiceCapture(settings.speakerVoices || wantsSpeech) } }
+    }
     /// The record's own recognizer settled segment `id` (`RecordRefiner`): its text for the meeting
     /// record, "" when it heard nothing there.
     var onRefined: ((_ segmentID: Int, _ text: String) -> Void)?
@@ -140,6 +147,9 @@ final class ListenEngine {
     private var askShown = false
 
     private var audioTap: AudioSource?
+    /// Set by the app while 读出译文 lowers the original: the tap mutes the Mac and replays it at this
+    /// level. Takes effect when the tap (re)starts (`reconnectAudio`).
+    var replay: ReplayLevel?
     /// 会议室: the microphone Cicada listens to the room with; nil leaves the input on its default.
     var roomDevice: (() -> OutputDevice?)?
     /// The Mac reading a translation aloud, or the talk key held: the room mic hears silence then.
@@ -253,6 +263,8 @@ final class ListenEngine {
     }
 
     var resolvedTarget: String { settings.resolvedTarget(source: activeLang?.code) }
+    /// What a recent segment said (nil once it left the bar).
+    func segmentText(_ id: Int) -> String? { segments.first { $0.id == id }?.text }
 
     func languageSummary() -> String {
         let target = targetName(resolvedTarget)
@@ -395,7 +407,7 @@ final class ListenEngine {
         }
 
         guard startTap() else { return }
-        router.setVoiceCapture(settings.speakerVoices)
+        router.setVoiceCapture(settings.speakerVoices || wantsSpeech)
         isRunning = true
         startTickTimer()
 
@@ -488,12 +500,22 @@ final class ListenEngine {
             setStatus(L("请在系统设置里允许“系统音频录制”，再重新打开知了"))
             return false
         }
-        let tap = SystemAudioTap()
+        var tap = SystemAudioTap()
         let router = self.router
         tap.onAudio = { pcm in router.push(pcm) }
         tap.onRateChange = { [weak self] in MainActor.assumeIsolated { self?.reconnectAudio() } }
+        tap.replay = role == .main ? replay : nil
+        if tap.replay != nil {
+            do { try tap.start() } catch {
+                // The original can't be replayed here: listen plainly rather than leave the Mac muted.
+                debugLog("audio tap: replay failed (\(error)), listening without lowering the original")
+                tap = SystemAudioTap()
+                tap.onAudio = { pcm in router.push(pcm) }
+                tap.onRateChange = { [weak self] in MainActor.assumeIsolated { self?.reconnectAudio() } }
+            }
+        }
         do {
-            try tap.start()
+            if tap.replay == nil { try tap.start() }
             audioTap = tap
             debugLog("audio tap started, permission \(SystemAudioPermission.status().map { "\($0)" } ?? "unreadable")")
             return true
@@ -863,6 +885,9 @@ final class ListenEngine {
             if refiner != nil { settled(refiner!.emitted(id: seg.id, start: seg.start, end: seg.end, text: seg.text)) }
             if settings.speakerVoices {
                 seg.voiceSamples = router.voiceSamples(from: start, to: end)
+            }
+            if wantsSpeech, role == .main, let onSpeech, let samples = seg.voiceSamples ?? router.voiceSamples(from: start, to: end) {
+                onSpeech(seg.id, samples, seg.sourceCode)
             }
             nextSegmentID += 1
             // How long ago, in real time, the sentence's last word was spoken.

@@ -10,7 +10,7 @@ import Foundation
 /// TTS arena). `inclusionai/ling-*` is Ling itself on the aggregators, so the prompts carry over.
 struct AIProvider: Identifiable, Equatable {
     enum Kind: String, CaseIterable, Identifiable {
-        case ling, openrouter, zenmux, openai, custom
+        case ling, openrouter, zenmux, openai, gemini, anthropic, custom
         var id: String { rawValue }
     }
 
@@ -75,13 +75,32 @@ struct AIProvider: Identifiable, Equatable {
         textModels: [Model(id: "gpt-5.4-nano", note: L("够用、更省"))],
         voiceModels: [], voices: [], clones: false, hearsAudio: false, spacing: 0.1)
 
+    /// Google's Gemini through its OpenAI-compatible endpoint (a free AI Studio key works). The
+    /// "-latest" aliases follow Google's renames; on the free tier the full Flash was often busy
+    /// (503) or slow, Flash-Lite answered a sentence in about 1.5 s (measured 2026-11).
+    static let google = AIProvider(
+        id: .gemini, name: "Gemini", base: URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/"),
+        site: URL(string: "https://aistudio.google.com/apikey"),
+        textModels: [Model(id: "gemini-flash-lite-latest", note: L("快，免费额度够用")),
+                     Model(id: "gemini-flash-latest", note: L("更准，可能较慢"))],
+        voiceModels: [], voices: [], clones: false, hearsAudio: false, spacing: 0.1)
+
+    /// Anthropic's Claude through its own Messages API (`LingClient` converts the chat it sends).
+    static let anthropic = AIProvider(
+        id: .anthropic, name: "Claude", base: URL(string: "https://api.anthropic.com/v1/"),
+        site: URL(string: "https://console.anthropic.com/settings/keys"),
+        textModels: [Model(id: "claude-opus-5-5", note: L("最准")),
+                     Model(id: "claude-sonnet-5-5", note: L("更快")),
+                     Model(id: "claude-haiku-5-5", note: L("最快、最省"))],
+        voiceModels: [], voices: [], clones: false, hearsAudio: false, spacing: 0.1)
+
     /// Any OpenAI-compatible address (a company gateway, Ollama, LM Studio…). Voices only when the
     /// user names a speech model; plain standard requests, none of Ling's workarounds.
     static let custom = AIProvider(
         id: .custom, name: L("自定义服务"), base: nil, site: nil,
         textModels: [], voiceModels: [], voices: [], clones: false, hearsAudio: false, spacing: 0.1)
 
-    static let all: [AIProvider] = [.ling, .openrouter, .zenmux, .openai, .custom]
+    static let all: [AIProvider] = [.ling, .openrouter, .zenmux, .openai, .google, .anthropic, .custom]
 
     static func named(_ raw: String) -> AIProvider { all.first { $0.id.rawValue == raw } ?? .ling }
 
@@ -199,6 +218,13 @@ struct AIConfig: Equatable {
         case .openai:
             body["max_completion_tokens"] = maxTokens
             body["reasoning_effort"] = "none"
+        case .gemini:
+            // No reasoning_effort: Gemini's endpoint refuses "none" (400).
+            body["max_tokens"] = maxTokens
+            body["temperature"] = 0.2
+        case .anthropic:
+            // `LingClient.anthropicBody` turns this into a Messages request (thinking set per model there).
+            body["max_tokens"] = maxTokens
         case .custom:
             body["max_tokens"] = maxTokens
             body["temperature"] = 0.2
@@ -220,12 +246,31 @@ struct AIConfig: Equatable {
 
     /// Text models from a `/models` reply, recommended ones first. Leaves out what cannot chat
     /// (speech, transcription, images, embeddings) when the service says so, or by name for OpenAI.
+    /// Gemini's list names models "models/gemini-…"; its chat takes the bare name.
+    static func bareModel(_ id: String) -> String { id.hasPrefix("models/") ? String(id.dropFirst(7)) : id }
+
+    /// A model to start a custom service with when none is set: a fast general one ("flash"), not
+    /// one for images, speech or embeddings; else the first listed.
+    static func firstChoice(_ catalog: [String]) -> String? {
+        let general = catalog.filter { id in
+            !["image", "tts", "live", "audio", "embed", "vision", "learnlm", "aqa"].contains { id.lowercased().contains($0) }
+        }
+        // Aliases that follow the maker's renames first (on Gemini's free tier the Lite one answered quickly).
+        if let alias = general.first(where: { $0.hasSuffix("flash-lite-latest") }) ?? general.first(where: { $0.hasSuffix("flash-latest") }) {
+            return alias
+        }
+        return general.first { $0.lowercased().contains("flash") && !$0.lowercased().contains("lite") }
+            ?? general.first { $0.lowercased().contains("flash") }
+            ?? general.first ?? catalog.first
+    }
+
     static func textModels(fromCatalog data: Data, recommended: [String]) -> [String] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = root["data"] as? [[String: Any]] else { return recommended }
         var ids: [String] = []
         for m in list {
-            guard let id = m["id"] as? String, !id.hasSuffix(":batch") else { continue }
+            guard let raw = m["id"] as? String, !raw.hasSuffix(":batch") else { continue }
+            let id = AIConfig.bareModel(raw)
             let arch = m["architecture"] as? [String: Any]
             let out = (m["output_modalities"] ?? arch?["output_modalities"]) as? [String]
             if let out, out != ["text"], !out.contains("text") { continue }

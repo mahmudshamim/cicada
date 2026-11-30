@@ -350,7 +350,8 @@ final class LingClient: ObservableObject {
                 r.pass(upTo: .key, seconds: Date().timeIntervalSince(started))
                 let credits = try? await get("credits", key: key)
                 r.balance = AICheck.balance(key: info, credits: credits)
-            case .openai:
+            case .openai, .gemini, .anthropic:
+                // The key opens the model list; the model itself is checked against that list below.
                 _ = try await get("models", key: key)
                 r.pass(upTo: .key, seconds: Date().timeIntervalSince(started))
             case .zenmux:
@@ -390,8 +391,15 @@ final class LingClient: ObservableObject {
         } catch {
             r.fail(.reach, .unreachable)
         }
-        if r.failure == nil, c.provider.id != .ling {
+        // The list even when the sentence failed but the key works: a custom service set up without
+        // a model fails here (no model yet), and without the list there is none to pick.
+        if r.failure.map({ $0.step == .text }) ?? true, c.provider.id != .ling {
             await fetchCatalog()
+            if c.provider.id == .custom, c.textModel.isEmpty, let pick = AIConfig.firstChoice(catalog) {
+                debugLog("ai custom: no model set, taking \(pick)")
+                onDefaultModel?(pick)
+                return
+            }
             // A model the service no longer lists fails here, before a meeting finds out. One a real
             // sentence just went through exists whatever the list says (an alias, a name typed by hand).
             if let listed, !c.textModel.isEmpty, r[.text] == .untested {
@@ -585,6 +593,9 @@ final class LingClient: ObservableObject {
         notesCatalog = AIConfig.textModels(fromCatalog: data, recommended: [])
         debugLog("ai notes: \(notesCatalog.count) models")
     }
+
+    /// A custom service had no model and its list has one to start with (the app saves it and checks again).
+    var onDefaultModel: ((String) -> Void)?
 
     /// The service's text models, for the model menu. Quietly empty when it has no `/models`.
     func fetchCatalog() async {
@@ -939,6 +950,11 @@ final class LingClient: ObservableObject {
     /// again until settings change.
     private func postChat(_ body: [String: Any], base: URL? = nil, key: String, timeout: TimeInterval,
                           notes: Bool = false) async throws -> [String: Any] {
+        // Claude speaks the Messages API: the same chat, asked and answered in its shape.
+        if (base ?? config().base)?.host == "api.anthropic.com" {
+            let root = try await post("messages", body: Self.anthropicBody(body), base: base, key: key, timeout: timeout, notes: notes)
+            return try Self.chatShape(fromAnthropic: root)
+        }
         do {
             return try await post("chat/completions", body: body, base: base, key: key, timeout: timeout, notes: notes)
         } catch Failure.http(let code) where (code == 400 || code == 422) && body["chat_template_kwargs"] != nil {
@@ -955,6 +971,49 @@ final class LingClient: ObservableObject {
                 throw Failure.http(code)
             }
         }
+    }
+
+    /// An OpenAI-style chat body as an Anthropic Messages request: the system messages become
+    /// `system`, JSON mode is dropped (the prompt asks for JSON and the parsers find it). Thinking:
+    /// off where the model allows it (Haiku); Opus 5.5 and Sonnet 5.5 refuse "disabled", so they
+    /// run at low effort instead, which keeps a sentence quick. No temperature: current models refuse it.
+    nonisolated static func anthropicBody(_ chat: [String: Any]) -> [String: Any] {
+        let messages = chat["messages"] as? [[String: Any]] ?? []
+        let system = messages.filter { $0["role"] as? String == "system" }.compactMap { $0["content"] as? String }
+        let turns: [[String: Any]] = messages.filter { $0["role"] as? String != "system" }.map { m in
+            let text = (m["content"] as? String)
+                ?? (m["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined(separator: "\n") ?? ""
+            return ["role": m["role"] as? String ?? "user", "content": text]
+        }
+        let model = chat["model"] as? String ?? ""
+        var body: [String: Any] = [
+            "model": model,
+            "max_tokens": chat["max_tokens"] as? Int ?? chat["max_completion_tokens"] as? Int ?? 1024,
+            "messages": turns,
+        ]
+        if !system.isEmpty { body["system"] = system.joined(separator: "\n\n") }
+        if model.contains("haiku") {
+            body["thinking"] = ["type": "disabled"]
+        } else {
+            body["output_config"] = ["effort": "low"]
+        }
+        return body
+    }
+
+    /// A Messages reply in the chat shape the callers read: its text, why it stopped, the tokens.
+    nonisolated static func chatShape(fromAnthropic root: [String: Any]) throws -> [String: Any] {
+        if root["stop_reason"] as? String == "refusal" { throw Failure.parse }
+        let blocks = root["content"] as? [[String: Any]] ?? []
+        let text = blocks.filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }.joined()
+        let finish: String = switch root["stop_reason"] as? String {
+        case "max_tokens": "length"
+        default: "stop"
+        }
+        let usage = root["usage"] as? [String: Any]
+        return [
+            "choices": [["message": ["role": "assistant", "content": text], "finish_reason": finish]],
+            "usage": ["prompt_tokens": usage?["input_tokens"] as? Int ?? 0, "completion_tokens": usage?["output_tokens"] as? Int ?? 0],
+        ]
     }
 
     /// `base`: another address than the service's (notes' own server); `notes`: a refused key is
@@ -986,7 +1045,13 @@ final class LingClient: ObservableObject {
     private func send(_ request: URLRequest, key: String, contentType: String? = "application/json",
                       notes: Bool = false) async throws -> Data {
         var req = request
-        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        // Anthropic takes its key in its own header, with the API version it speaks.
+        if req.url?.host == "api.anthropic.com" {
+            if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "x-api-key") }
+            req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        } else if !key.isEmpty {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
         if let contentType { req.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         let data: Data
         let response: URLResponse

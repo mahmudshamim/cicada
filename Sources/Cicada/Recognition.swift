@@ -154,6 +154,14 @@ enum Recognition {
         return ns.domain == "LiveSubsSpeech" && [2, 3, 4].contains(ns.code)
     }
 
+    /// BCP-47 ids of every language this device's recognizer can hear (downloaded or not): only the
+    /// macOS 26 one says; the older recognizer, the dictation model and the cloud keep the built-in list.
+    static func supportedLocales() async -> [String] {
+        guard host == nil, !cloudOnly, !legacy, !dictationModel else { return [] }
+        if #available(macOS 26, *) { return await SpeechTranscriber.supportedLocales.map { $0.identifier(.bcp47) } }
+        return []
+    }
+
     /// BCP-47 ids of the languages that can be recognized right now without a download.
     static func installedLocales() async -> Set<String> {
         if cloudOnly { return Set(sourceLanguages.map(\.locale)) }

@@ -157,7 +157,7 @@ struct AICheck: Equatable {
     /// The step a check's first request was proving: OpenRouter and OpenAI read key info, the
     /// others ask the text model directly.
     static func firstStep(_ provider: AIProvider.Kind) -> StepID {
-        provider == .openrouter || provider == .openai ? .key : .text
+        [.openrouter, .openai, .gemini, .anthropic].contains(provider) ? .key : .text
     }
 
     /// Which step a failed request stops at, and why. `step` is the step the request was proving
@@ -176,12 +176,15 @@ struct AICheck: Equatable {
     }
 
     /// The prefix of a key says whose it is: `sk-or-` OpenRouter, `sk-payg` ZenMux, `sk-mgmt` ZenMux's
-    /// management key (it can't call models). nil: nothing to tell.
+    /// management key (it can't call models), `sk-ant-` Anthropic, `AIza` / `AQ.` Google (Gemini).
+    /// nil: nothing to tell.
     static func owner(ofKey key: String) -> (service: AIProvider.Kind, management: Bool)? {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if k.hasPrefix("sk-or-") { return (.openrouter, false) }
         if k.hasPrefix("sk-payg") { return (.zenmux, false) }
         if k.hasPrefix("sk-mgmt") { return (.zenmux, true) }
+        if k.hasPrefix("sk-ant-") { return (.anthropic, false) }
+        if k.hasPrefix("AIza") || k.hasPrefix("AQ.") { return (.gemini, false) }
         return nil
     }
 
@@ -189,7 +192,7 @@ struct AICheck: Equatable {
     static func listedModels(_ data: Data) -> Set<String>? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = root["data"] as? [[String: Any]] else { return nil }
-        let ids = list.compactMap { $0["id"] as? String }
+        let ids = list.compactMap { ($0["id"] as? String).map(AIConfig.bareModel) }
         return ids.isEmpty ? nil : Set(ids)
     }
 

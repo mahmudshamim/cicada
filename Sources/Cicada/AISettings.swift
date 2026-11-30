@@ -10,6 +10,8 @@ struct AISettingsView: View {
     @ObservedObject var settings: AppSettings
     @State private var draft = ""
     @State private var editing = false
+    /// 移除 key asks once: the service stops until a key is pasted again.
+    @State private var confirmRemove = false
     @State private var baseDraft = ""
     @State private var textDraft = ""
     @State private var notesKeyDraft = ""
@@ -47,6 +49,8 @@ struct AISettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { syncDrafts() }
+        // The app picked a model (none was set): show it, so 保存 doesn't write the empty field back.
+        .onChange(of: settings.aiModels["custom"]) { _, now in if !editing { textDraft = now ?? "" } }
         .onChange(of: settings.aiProvider) { _, _ in syncDrafts(); editing = false; draft = ""; keyHint = nil }
     }
 
@@ -517,6 +521,25 @@ struct AISettingsView: View {
                     SoftButton(L("更换")) { draft = ""; editing = true }
                     SoftButton(ling.aiCheck.running ? L("正在检查…") : L("重新检查")) { Task { await ling.check() } }
                         .disabled(ling.aiCheck.running)
+                    // Next to 更换, not a grey word in the footer: people looked for it and gave up.
+                    Button { confirmRemove = true } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "trash").font(.system(size: 11, weight: .semibold))
+                            Text("移除").font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(Palette.error)
+                        .padding(.horizontal, 12).frame(height: 28)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(Palette.errorPale))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("从这台 Mac 上删掉这个 key"))
+                    .confirmationDialog(L("移除 \(name) 的 key？"), isPresented: $confirmRemove) {
+                        Button(L("移除 key"), role: .destructive) { ling.removeKey(); editing = false }
+                        Button(L("取消"), role: .cancel) {}
+                    } message: {
+                        Text("翻译改用 Google，纪要会停下，直到再填入 key。")
+                    }
                 }
                 if showSteps {
                     AICheckSteps(model: model, ling: ling, recheckInStep: false) { draft = ""; editing = true }
@@ -571,10 +594,7 @@ struct AISettingsView: View {
                 Image(systemName: "lock").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
                 Text(lockLine).font(.system(size: 11)).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                if let key = ling.key, !key.isEmpty, !editing {
-                    Button("移除") { ling.removeKey() }
-                        .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.secondary)
-                }
+
             }
         }
         .padding(16)
@@ -596,6 +616,8 @@ struct AISettingsView: View {
     private var keyPlaceholder: String {
         switch provider.id {
         case .openrouter: "sk-or-…"
+        case .gemini: "AIza…"
+        case .anthropic: "sk-ant-…"
         case .custom: AIProvider.isNearby(baseDraft) ? L("本机和局域网服务可不填") : "sk-…"
         default: "sk-…"
         }

@@ -258,6 +258,11 @@ final class AppSettings: ObservableObject {
     @Published var listenSource: String {
         didSet { save() }
     }
+    /// 打开 App 就开始听: launch starts listening to the Mac's sound (never the mic). On by default;
+    /// off, the app opens quiet and the panel's switch starts it.
+    @Published var listenAtLaunch: Bool {
+        didSet { save() }
+    }
     /// 开始听时打开麦克风: a user-started meeting, or a meeting app's call, also opens the room
     /// microphone, once per meeting. Off by default: an open mic pauses 不用按键 and hears the
     /// speakers. Launch never opens the microphone by itself.
@@ -266,6 +271,36 @@ final class AppSettings: ObservableObject {
     }
     /// The microphone chosen beside 打开麦克风, by UID; empty is 自动. Never the system default's.
     @Published var roomMicUID: String {
+        didSet { save() }
+    }
+    /// 读出译文: each finished translation of what the Mac plays is read aloud on the default output
+    /// (headphones), so you hear the other side in your language. Off by default; never the room mic's.
+    @Published var readAloud: Bool {
+        didSet { save() }
+    }
+    /// The other side's own voice while a line is read: "keep", "lower" (default) or "mute". Lowering
+    /// mutes the Mac's sound at the tap and replays it (`SystemAudioTap.replay`), as Meet does.
+    @Published var originalVoice: String {
+        didSet { save() }
+    }
+    /// Who reads: "mac" (the Mac's own voice, free; default) or "ai" (the AI service's natural
+    /// voice, which costs per line). Only offered while the service has voices.
+    @Published var readAloudVoice: String {
+        didSet { save() }
+    }
+    /// 实时语音翻译: 读出译文 speaks through Gemini Live, speech to speech (`LiveInterpreter`), instead
+    /// of reading the written translation. Off by default: the audio goes to Google.
+    @Published var liveVoice: Bool {
+        didSet { save() }
+    }
+    /// 停顿就说出去: with 实时语音翻译, a press of the talk key is cut at each pause and every piece
+    /// goes out while you go on, instead of all of it after the key comes up. Off by default: a
+    /// pause mid-sentence sends half a sentence.
+    @Published var liveCutAtPauses: Bool {
+        didSet { save() }
+    }
+    /// How fast lines are read: 1 (as the voice speaks), 1.2 or 1.4. Lines waiting speed it up more.
+    @Published var readAloudSpeed: Double {
         didSet { save() }
     }
     /// Only the room: nothing is in a call on this Mac (the translation is read out of the speakers).
@@ -281,6 +316,9 @@ final class AppSettings: ObservableObject {
     var debug: Bool { defaults.bool(forKey: "debug") }
 
     init() {
+        // The recognizer's extra languages as of last launch, so a choice of one (Italian, Hindi…)
+        // is found before `AppModel.launch` asks the recognizer again.
+        addHeardLanguages(UserDefaults.standard.stringArray(forKey: "heardLocales") ?? [])
         if let s = defaults.string(forKey: "sourceMode"), s != "auto",
            let lang = sourceLanguages.first(where: { $0.locale == s }) {
             sourceMode = .fixed(lang)
@@ -331,6 +369,7 @@ final class AppSettings: ObservableObject {
         silenceMinutes = defaults.object(forKey: "silenceMinutes") as? Double ?? 10
         listenSource = ["room", "both"].contains(defaults.string(forKey: "listenSource")) ? defaults.string(forKey: "listenSource")! : "system"
         autoMicOnStart = defaults.bool(forKey: "autoMicOnStart")
+        listenAtLaunch = defaults.object(forKey: "listenAtLaunch") as? Bool ?? true
         roomMicUID = defaults.string(forKey: "roomMicUID") ?? ""
         diagnostics = defaults.object(forKey: "diagnostics") as? Bool ?? DevBuild.isDev
         notesCapturable = defaults.bool(forKey: "notesCapturable")
@@ -347,6 +386,12 @@ final class AppSettings: ObservableObject {
         }
         speakerMemory = defaults.object(forKey: "speakerMemory") as? Bool ?? true
         speakerEveryLine = defaults.object(forKey: "speakerEveryLine") as? Bool ?? false
+        readAloud = defaults.bool(forKey: "readAloud")
+        originalVoice = defaults.string(forKey: "originalVoice") ?? "lower"
+        readAloudVoice = defaults.string(forKey: "readAloudVoice") ?? "mac"
+        readAloudSpeed = defaults.object(forKey: "readAloudSpeed") as? Double ?? 1
+        liveVoice = defaults.bool(forKey: "liveVoice")
+        liveCutAtPauses = defaults.bool(forKey: "liveCutAtPauses")
     }
 
     private func save() {
@@ -396,6 +441,7 @@ final class AppSettings: ObservableObject {
         defaults.set(silenceMinutes, forKey: "silenceMinutes")
         defaults.set(listenSource, forKey: "listenSource")
         defaults.set(autoMicOnStart, forKey: "autoMicOnStart")
+        defaults.set(listenAtLaunch, forKey: "listenAtLaunch")
         defaults.set(roomMicUID, forKey: "roomMicUID")
         defaults.set(diagnostics, forKey: "diagnostics")
         defaults.set(notesCapturable, forKey: "notesCapturable")
@@ -404,6 +450,12 @@ final class AppSettings: ObservableObject {
         defaults.set(speakerMemory, forKey: "speakerMemory")
         defaults.set(fixMisheard, forKey: "fixMisheard")
         defaults.set(askNames, forKey: "askNames")
+        defaults.set(readAloud, forKey: "readAloud")
+        defaults.set(originalVoice, forKey: "originalVoice")
+        defaults.set(readAloudVoice, forKey: "readAloudVoice")
+        defaults.set(readAloudSpeed, forKey: "readAloudSpeed")
+        defaults.set(liveVoice, forKey: "liveVoice")
+        defaults.set(liveCutAtPauses, forKey: "liveCutAtPauses")
     }
 
     /// Target language. "Follow system" translates into my language, or into the next system

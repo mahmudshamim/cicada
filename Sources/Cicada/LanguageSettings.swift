@@ -19,12 +19,44 @@ struct LanguageSettings: View {
                 SettingsRow(title: L("字幕"), detail: L("只看原文时不翻译，也不用 Ling 额度")) {
                     Segments(options: subtitleOptions, value: settings.subtitles) { model.setSubtitles($0) }
                 }
-                SettingsRow(title: L("翻译成"), detail: targetDetail, divider: false) {
+                SettingsRow(title: L("翻译成"), detail: targetDetail) {
                     PillMenu(value: settings.target == "system" ? L("跟随系统（\(targetName(model.listen.resolvedTarget))）")
                                                                 : targetName(settings.target),
                              options: [("system", L("跟随系统"))] + targetLanguages.map { ($0.code, $0.name) }) {
                         model.targetSelection = $0
                     }
+                }
+                // Room only: the mic would hear the reading (`AppModel.readAloudLine`).
+                SettingsRow(title: L("读出译文"), detail: settings.listensToRoom ? L("只听会议室时不读，戴耳机听电脑时可用")
+                                                                           : L("用耳机听，按住说话时暂停")) {
+                    Toggle("读出译文", isOn: $settings.readAloud)
+                        .toggleStyle(.switch).labelsHidden().controlSize(.small).tint(Palette.ink)
+                }
+                SettingsRow(title: L("实时语音翻译"),
+                            detail: model.liveAvailable ? L("像 Google Meet：更快、声音自然；对方的声音会发给 Google") : L("在 AI 服务里接上 Gemini 后可用")) {
+                    Toggle("实时语音翻译", isOn: $settings.liveVoice)
+                        .toggleStyle(.switch).labelsHidden().controlSize(.small).tint(Palette.ink)
+                        .disabled(!model.liveAvailable || !settings.readAloud)
+                }
+                // Only while the AI service has voices: there is nothing to pick otherwise.
+                if model.ling.speaks {
+                    SettingsRow(title: L("读出用的声音"), detail: L("AI 声音更自然，每句按 AI 服务计费")) {
+                        Segments(options: [("mac", L("本机")), ("ai", L("AI"))], value: settings.readAloudVoice) {
+                            settings.readAloudVoice = $0
+                        }
+                        .disabled(!settings.readAloud).opacity(settings.readAloud ? 1 : 0.45)
+                    }
+                }
+                SettingsRow(title: L("读的速度"), detail: L("说得快时会自动再快一点，跟上对方")) {
+                    Segments(options: [("1.0", L("正常")), ("1.2", L("快")), ("1.4", L("更快"))],
+                             value: String(format: "%.1f", settings.readAloudSpeed)) { settings.readAloudSpeed = Double($0) ?? 1 }
+                        .disabled(!settings.readAloud).opacity(settings.readAloud ? 1 : 0.45)
+                }
+                SettingsRow(title: L("读的时候，对方原声"), detail: L("调低时更像 Google Meet 的语音翻译"), divider: false) {
+                    Segments(options: [("keep", L("不变")), ("lower", L("调低")), ("mute", L("静音"))],
+                             value: settings.originalVoice) { settings.originalVoice = $0 }
+                        .disabled(!settings.readAloud || settings.listensToRoom)
+                        .opacity(settings.readAloud && !settings.listensToRoom ? 1 : 0.45)
                 }
             }
             group(L("纪要")) {

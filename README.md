@@ -61,7 +61,7 @@ With an AI service connected, misheard names and terms are fixed on the spot: ho
 
 ### Live subtitles and language detection
 
-Cicada detects the spoken language within seconds and translates it into your system language; press `⌃⌥S` to switch display modes. The subtitle bar only appears when someone speaks and turns see-through under your pointer so it stays out of the way. On macOS 26 with Apple silicon, Cicada also re-listens on device to refine each line 15 to 30 seconds later, fixing typos and missed words.
+Cicada detects the spoken language within seconds and translates it into your system language; press `⌃⌥S` to switch display modes. The subtitle bar only appears when someone speaks and turns see-through under your pointer so it stays out of the way. On macOS 26 with Apple silicon, Cicada also re-listens on device to refine each line 15 to 30 seconds later, fixing typos and missed words. On a Mac, turn on **Settings › Language › Read translations aloud** to also hear each translated line in your headphones; it pauses while you hold the talk key, and lowers their own voice while it reads, as Google Meet does. With Gemini as the AI service, turn on **Live speech translation** to hear them interpreted speech to speech about a second and a half after each sentence, in a natural voice (their audio goes to Google). With the talk key it speaks for you too, about a second after you let go; turn on **Settings › Interpreting › Send at each pause** and each part goes out when you pause, while you keep talking.
 
 ### In-person and hybrid meetings
 
@@ -132,7 +132,7 @@ The table below shows the setup on Apple silicon Macs. When using a self-hosted 
 1. Sign up and log in on the [Ling open platform](https://chat.ant-ling.com/platform/api), create a token, and copy the key starting with `sk-`.
 2. Open **Settings › AI Service** in Cicada (or the banner at the top of the notes window), paste the key, and save.
 
-**Can't sign up for Ling?** At the top right of **Settings › AI Service** (or by clicking **Can't use Ling?** during onboarding), you can switch to OpenRouter, ZenMux, OpenAI, or any OpenAI-compatible service (including local or LAN services like Ollama, vLLM, SGLang, Qwen3-ASR, and Whisper).
+**Can't sign up for Ling?** At the top right of **Settings › AI Service** (or by clicking **Can't use Ling?** during onboarding), you can switch to OpenRouter, ZenMux, OpenAI, Gemini (a free Google AI Studio key works), Claude, or any OpenAI-compatible service (including local or LAN services like Ollama, vLLM, SGLang, Qwen3-ASR, and Whisper).
 
 After switching, live notes and full-sentence translation still work, and OpenRouter and ZenMux can also use natural Gemini voices for interpreting; one-step voice translation and voice cloning are supported only by Ling. With a self-hosted service, notes and speaker naming can use a stronger model of their own, or connect to another service (enter its own address and key); search for models in the list, or type one in directly if it isn't found. When Windows, Linux, or Android switches to another service, listening to the other side also goes through the new service, so subtitles run 1–2 seconds behind Ling. If a connection fails, Settings tells you directly whether it's a key, model, or proxy issue (see the [setup page](https://cicada.indaloop.app/en/start/#proxy) for proxy details).
 

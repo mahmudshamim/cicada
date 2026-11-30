@@ -19,7 +19,7 @@ struct OnboardingKeyStep: View {
     /// while this step is open (or a reused window) never leaves the Ling title over another service.
     private var other: Bool { settings.provider.id != .ling }
 
-    private static let others: [AIProvider] = [.openrouter, .zenmux, .openai]
+    private static let others: [AIProvider] = [.openrouter, .zenmux, .openai, .google, .anthropic]
 
     static let platform = URL(string: "https://chat.ant-ling.com/platform/api")!
 
@@ -334,7 +334,9 @@ struct OnboardingKeyStep: View {
     private func pasteAndCheck() {
         if !draft.isEmpty { save(draft); return }
         let text = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard text.hasPrefix("sk-"), !text.contains(where: \.isWhitespace) else { clipboardEmpty = true; return }
+        // Google's keys don't start with sk-.
+        guard text.hasPrefix("sk-") || AICheck.owner(ofKey: text)?.service == .gemini,
+              !text.contains(where: \.isWhitespace) else { clipboardEmpty = true; return }
         save(text)
     }
 

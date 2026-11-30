@@ -277,7 +277,8 @@ struct SampleCallCard: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
         .frame(maxWidth: .infinity)
-        .frame(height: 210)
+        // 190, not 210: the step also holds 读出译文 now, and the last card met 继续.
+        .frame(height: 190)
         .background(Color(red: 0.1, green: 0.11, blue: 0.13))
         .overlay(alignment: .topLeading) {
             if sample.playing {
@@ -425,6 +426,9 @@ struct OnboardingView: View {
                 .padding(.top, 8)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(L("第 \(step) 步，共 \(Self.steps) 步：\(stepNames[step - 1])"))
+                // How much of what a call needs is done (the panel's 准备情况), whatever the step.
+                SetupRing(progress: model.setupCheck.progress, size: 42)
+                    .help(L("设置完成 \(Int((model.setupCheck.progress * 100).rounded()))%"))
             }
         }
     }
@@ -434,11 +438,21 @@ struct OnboardingView: View {
             // In the checklist, 先不用了 replaces 上一步, but only when speaking was turned on right here:
             // someone re-running the guide with it already on shouldn't have it switched off.
             if step > 1 && !(step == 4 && model.onboardingSpeakSetup == .checklist) {
-                Button("上一步") {
+                Button {
                     model.onboardingKeySkip = false
                     step -= 1
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.left")
+                        Text("上一步")
+                    }
+                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink)
+                    .padding(.horizontal, 22).frame(height: 44)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Palette.line, lineWidth: 1))
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).foregroundStyle(Palette.secondary)
+                .buttonStyle(.plain)
             }
             Spacer()
             switch step {
@@ -574,7 +588,7 @@ struct OnboardingView: View {
     // MARK: Step 2: the sample meeting
 
     private var tryIt: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             title(L("放一段会议试试"), L("一段 9 秒的英文会议，字幕会跟着声音实时出来。"))
             SampleCallCard(sample: sample, liveSource: model.liveSource, liveTranslation: model.liveTranslation) {
                 model.ensureListening()
@@ -583,11 +597,31 @@ struct OnboardingView: View {
 
             HStack(spacing: 12) {
                 ChoiceRow(label: L("听到"), value: heardName, badge: nil, options: sourceOptions) { model.sourceSelection = $0 }
+                    .onboardingField()
                 ChoiceRow(label: L("翻译成"), value: targetName(model.listen.resolvedTarget),
                           badge: settings.target == "system" ? L("跟随系统") : nil, options: targetOptions) { model.targetSelection = $0 }
+                    .onboardingField()
             }
+            readAloudCard
             OnboardingNotesTeaser(ling: model.ling)
         }
+    }
+
+    /// 读出译文, offered where the sample plays: turned on here, the sample is heard read aloud.
+    private var readAloudCard: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "headphones").font(.system(size: 16, weight: .semibold)).foregroundStyle(Palette.ink)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("读出译文").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink)
+                Text(L("戴耳机，把对方的话用\(targetName(model.listen.resolvedTarget))读给你听"))
+                    .font(.system(size: 12)).foregroundStyle(Palette.secondary)
+            }
+            Spacer()
+            Toggle("读出译文", isOn: $settings.readAloud)
+                .toggleStyle(.switch).labelsHidden().tint(Palette.ink)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
     }
 
     private var heardName: String {
@@ -618,6 +652,25 @@ struct OnboardingView: View {
                 title(L("线上开会时要说外语吗？"), L("按住一个键说\(settings.speakFromLang.name)，线上的人听到翻译后的语音。"))
                 Spacer()
                 if speakSetupShown { talkKeyHint }
+            }
+            // The language you speak: left to the system's, it was English on an English Mac
+            // whoever was setting it up.
+            // Both ends of what you say: the language you speak, and the one they hear.
+            HStack(spacing: 12) {
+                ChoiceRow(label: L("我说"), value: settings.speakFromLang.name,
+                          options: sourceLanguages.map { ($0.locale, $0.name) }) {
+                    settings.speakFrom = $0
+                    model.speakFromChanged()
+                }
+                .onboardingField()
+                ChoiceRow(label: L("对方听到"),
+                          value: settings.speakTo == "room" ? L("跟随对方（\(targetName(model.speak.targetCode))）")
+                                                            : targetName(settings.speakTo),
+                          options: [("room", L("跟随对方"))] + targetLanguages.map { ($0.code, $0.name) }) {
+                    settings.speakTo = $0
+                    model.objectWillChange.send()
+                }
+                .onboardingField()
             }
             if speakSetupShown { speakChecklist } else { speakChoice }
         }
@@ -836,5 +889,13 @@ struct OnboardingNotesTeaser: View {
             .background(RoundedRectangle(cornerRadius: 14).fill(Color.white))
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(Palette.line, lineWidth: 1))
         }
+    }
+}
+
+private extension View {
+    /// The guide's pickers sit on a ground their own fill all but matches: a hairline shows they
+    /// are fields to click.
+    func onboardingField() -> some View {
+        overlay(RoundedRectangle(cornerRadius: 11).stroke(Palette.line, lineWidth: 1))
     }
 }

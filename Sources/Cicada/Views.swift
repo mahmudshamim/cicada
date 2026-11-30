@@ -94,18 +94,11 @@ struct ChoiceRow: View {
         self.init(label: label, value: value, badge: badge, compact: compact, sections: [(nil, options)], onPick: onPick)
     }
 
+    @State private var open = false
+
     var body: some View {
-        Menu {
-            // Sections, not Dividers: the menu draws the separators itself, and a Divider next to
-            // a headed Section would draw a second one.
-            ForEach(sections.indices, id: \.self) { i in
-                if let header = sections[i].header {
-                    Section(header) { buttons(sections[i].options) }
-                } else {
-                    Section { buttons(sections[i].options) }
-                }
-            }
-        } label: {
+        // A popover, not a Menu: the language lists are long enough to need a search field.
+        Button { open.toggle() } label: {
             HStack(spacing: 10) {
                 Text(label).font(.system(size: 12)).foregroundStyle(Palette.secondary).frame(width: uiIsChinese ? 44 : 72, alignment: .leading)
                 Text(value).font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink).lineLimit(1)
@@ -122,17 +115,15 @@ struct ChoiceRow: View {
             }
             .padding(.horizontal, 12)
             .frame(height: compact ? 40 : 44)
-            .background(RoundedRectangle(cornerRadius: 11).fill(Palette.ground))
+            .background(RoundedRectangle(cornerRadius: 11).fill(open ? Palette.line : Palette.ground))
             .contentShape(Rectangle())
         }
-        .menuStyle(.button)
         .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-    }
-
-    private func buttons(_ options: [ChoiceOption]) -> some View {
-        ForEach(options, id: \.id) { o in
-            Button(o.title) { onPick(o.id) }
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            ChoicePopover(sections: sections, current: value) { id in
+                open = false
+                onPick(id)
+            }
         }
     }
 }
@@ -206,16 +197,19 @@ struct MenuPanelView: View {
                     HStack(spacing: 6) {
                         Circle().fill(model.running ? Palette.accent : Color.gray.opacity(0.5)).frame(width: 7, height: 7)
                         // Two lines: "English (detecting…) → 简体中文" doesn't fit one beside the switch.
-                        Text(model.running ? model.summary : model.autoEnded ? L("会议已自动结束") : L("已暂停"))
+                        // Says what is happening now: listening keeps nothing until someone speaks.
+                        Text(model.running ? (model.liveHasLines ? model.summary : L("在听电脑声音 · 有人说话才记录"))
+                             : model.autoEnded ? L("会议已自动结束") : L("已暂停"))
                             .font(.system(size: 12)).foregroundStyle(Palette.secondary).lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     PanelImportLine(importer: model.importer, store: model.store)
                 }
                 Spacer()
-                Toggle("字幕", isOn: Binding(get: { model.running }, set: { model.setRunning($0) }))
-                    .toggleStyle(.switch).labelsHidden().tint(Palette.ink)
             }
+
+            // Starting is the one thing the panel is for: a button that says so, not a bare switch.
+            listenButton
 
             if let p = model.ending { MeetingEndingStrip(model: model, pending: p, compact: true) }
             // In subtitle-bar mode this is where the bar sends you to pick.
@@ -225,6 +219,9 @@ struct MenuPanelView: View {
             AIServiceStrip(model: model, ling: model.ling)
             // Right under the header: below the settings it was easy to miss.
             UpdateBanner(updates: model.updates, model: model)
+
+            // Is this Mac ready for a call, and if not, what is left: one line once it is.
+            SetupStatusCard(model: model, settings: settings)
 
             VStack(spacing: 6) {
                 ChoiceRow(label: L("听到"), value: heardValue.0, badge: heardValue.1, compact: true, sections: sourceSections) {
@@ -239,7 +236,9 @@ struct MenuPanelView: View {
                 }
             }
 
-            micRow
+            // The call both ways first (you hear them, they hear you), then the room's mic, which
+            // only feeds the notes: next to the talk key it read as the way the call hears you.
+            readAloudRow
 
             Divider()
 
@@ -256,6 +255,10 @@ struct MenuPanelView: View {
                 .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 9).fill(Palette.accentPale))
             }
+
+            Divider()
+
+            micRow
 
             Divider()
 
@@ -435,7 +438,7 @@ extension MenuPanelView {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("麦克风").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink)
-                Text(model.micOn ? L("桌边的人说话也会记下") : L("关着 · 只听电脑声音"))
+                Text(model.micOn ? L("桌边的人说话也会记下") : L("记下桌边的人，不传给对方"))
                     .font(.system(size: 12)).foregroundStyle(Palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -461,7 +464,7 @@ struct MicButton: View {
                 HStack(spacing: 5) {
                     Image(systemName: on ? "mic.fill" : "mic")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(on ? Palette.accent : (inHeader ? Palette.ink : Color.white))
+                        .foregroundStyle(on ? Palette.accent : Palette.ink)
                     Text(on ? L("关闭麦克风") : L("打开麦克风")).font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(ink(on))
                         .lineLimit(1).fixedSize()
@@ -474,9 +477,19 @@ struct MicButton: View {
             Rectangle().fill(divider(on)).frame(width: 1, height: 14)
             chooser(on)
         }
-        .background(RoundedRectangle(cornerRadius: 7).fill(background(on)))
-        .overlay(RoundedRectangle(cornerRadius: 7).stroke(border(on), lineWidth: 1))
+        .padding(.horizontal, raised(on) ? 4 : 0)
+        .background {
+            // In the panel, off: the same raised light button as 开始听 (no black block in the panel).
+            if raised(on) {
+                RaisedCapsule(dark: false)
+            } else {
+                RoundedRectangle(cornerRadius: 7).fill(background(on))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(border(on), lineWidth: 1))
+            }
+        }
     }
+
+    private func raised(_ on: Bool) -> Bool { !inHeader && !on }
 
     /// The room's microphones, with 自动 first naming the one it would take. A chosen one that is
     /// unplugged shows as 自动 until it is back.
@@ -503,11 +516,11 @@ struct MicButton: View {
         .help(L("选择麦克风"))
     }
 
-    private func ink(_ on: Bool) -> Color { !on && !inHeader ? Color.white : Palette.ink }
+    private func ink(_ on: Bool) -> Color { Palette.ink }
 
     private func divider(_ on: Bool) -> Color {
         if inHeader { return on ? Palette.accent.opacity(0.25) : Palette.line }
-        return on ? Palette.line : Color.white.opacity(0.25)
+        return Palette.line
     }
 
     private func background(_ on: Bool) -> Color {
@@ -518,6 +531,76 @@ struct MicButton: View {
     private func border(_ on: Bool) -> Color {
         if inHeader { return on ? Palette.accentPale : Palette.line }
         return on ? Palette.line : Palette.ink
+    }
+}
+
+// MARK: - 开始听 in the panel
+
+extension MenuPanelView {
+    /// Paused: a dark 开始听 button. Listening: the live accent, what is happening, and 停止.
+    var listenButton: some View {
+        let on = model.running
+        return Button { model.setRunning(!on) } label: {
+            HStack(spacing: 10) {
+                if on {
+                    BreathingDot(size: 8)
+                    Text("正在听").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink)
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Image(systemName: "stop.fill").font(.system(size: 10, weight: .bold))
+                        Text("停止").font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(Palette.accentInk)
+                } else {
+                    Image(systemName: "play.fill").font(.system(size: 12, weight: .bold)).foregroundStyle(Palette.accent)
+                    Text("开始听").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink)
+                    Spacer()
+                    Text("⌘R").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.tertiary)
+                }
+            }
+            .padding(.horizontal, 18).frame(height: 44)
+            .background {
+                if on {
+                    Capsule().fill(Palette.accentPale).overlay(Capsule().stroke(Palette.accent.opacity(0.5), lineWidth: 1))
+                } else {
+                    RaisedCapsule(dark: false)
+                }
+            }
+            .padding(.horizontal, on ? 0 : 5).padding(.vertical, on ? 0 : 3)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(on ? L("停止") : L("开始听"))
+        .accessibilityLabel(on ? L("停止") : L("开始听"))
+    }
+}
+
+// MARK: - 读出译文 in the panel
+
+extension MenuPanelView {
+    /// You hear them: the other side's lines read in your language. Says what and where, so the
+    /// switch explains itself next to 同声传译 (they hear you).
+    var readAloudRow: some View {
+        let room = settings.listensToRoom
+        let target = model.listen.resolvedTarget
+        let detail = room ? L("只听会议室时不读")
+            : model.liveActive ? (model.liveProblem ?? L("实时语音 · Gemini 直接说成\(targetName(target))"))
+            : !model.canReadAloud(target) ? L("这台 Mac 没有\(targetName(target))的声音")
+            : L("对方的话用\(targetName(target))读进耳机")
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Image(systemName: "headphones").font(.system(size: 12, weight: .semibold))
+                    Text("读出译文").font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundStyle(Palette.ink)
+                Text(detail).font(.system(size: 12)).foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Toggle("读出译文", isOn: $settings.readAloud)
+                .toggleStyle(.switch).labelsHidden().tint(Palette.ink).disabled(room)
+        }
     }
 }
 
@@ -532,7 +615,7 @@ extension MenuPanelView {
     private var speakMicLine: String {
         if settings.listensToRoom { return L("译文从扬声器念出来") }
         guard let mic = model.virtualMic?.name else { return L("先装好虚拟麦克风，对方才听得到") }
-        return settings.autoSystemMic ? L("系统麦克风换成 \(mic)") : L("译文送进 \(mic)")
+        return settings.autoSystemMic ? L("开始听时系统麦克风换成 \(mic)") : L("译文送进 \(mic)")
     }
 
     private var speakHelp: String {
@@ -545,10 +628,15 @@ extension MenuPanelView {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("同声传译").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.ink)
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.wave.2").font(.system(size: 12, weight: .semibold))
+                        Text("同声传译").font(.system(size: 14, weight: .semibold))
+                    }
+                    .foregroundStyle(Palette.ink)
+                    // Off, the line says how it is used: which key, which language in, which out.
                     if !settings.speakEnabled && !model.speakAsking {
-                        Text("说\(speakFrom) → \(speakTarget)").font(.system(size: 12))
-                            .foregroundStyle(Palette.secondary).lineLimit(1)
+                        Text(L("按住 \(talkKeyName) 说\(speakFrom)，对方听到\(speakTarget)")).font(.system(size: 12))
+                            .foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Spacer(minLength: 8)
@@ -586,7 +674,7 @@ extension MenuPanelView {
             questionLine(1) { Text(speakMicLine) }
             questionLine(2) {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 4) { Text("按住"); KeyCap(talkKeyName); Text("说话，松开后播出译文") }
+                    HStack(spacing: 4) { Text("按住"); KeyCap(talkKeyName); Text("说话，松开后播出译文（或点一下开始，再点一下发出）") }
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 4) { Text("按住"); KeyCap(talkKeyName) }
                         Text("说话，松开后播出译文")
@@ -638,13 +726,14 @@ extension MenuPanelView {
         let live = phase != .idle
         let problem = live ? nil : talkProblem
         let title: String = switch phase {
-        case .idle: L("按住说\(speakFrom)")
-        case .listening: L("正在听…")
+        case .idle: L("按住或点一下，说\(speakFrom)")
+        case .listening: model.talkLatched ? L("正在听，说完再点一下") : L("正在听…")
         case .translating: L("正在翻译…")
         case .speaking: L("正在播出…")
         }
         let hearer = model.micUsers.first { $0.state == .virtualMic }?.name
-        let detail = phase == .listening ? L("松开后播出\(speakTarget)")
+        let detail = phase == .listening
+            ? (model.talkLatched ? L("再按一次 \(talkKeyName) 播出\(speakTarget)") : L("松开后播出\(speakTarget)"))
             : live ? L("说\(speakFrom) → \(speakTarget)")
             : settings.listensToRoom ? L("扬声器念出\(speakTarget)")
             : hearer.map { L("对方听到 \(speakTarget) · \($0)") } ?? L("对方听到 \(speakTarget)")
@@ -826,6 +915,9 @@ struct MainWindowView: View {
     @State private var matchIndex = 0
     @State private var view = "both"
     @State private var tab = "notes"
+    /// A tab was clicked (or asked for): it stands, even 纪要 with nothing in it.
+    @State private var tabPicked = false
+    @State private var hoveredRow: String?
     @State private var jumpTo: Double?
     /// A topic's time picked in the notes, for the bilingual column beside them.
     @State private var quoteJump: Double?
@@ -942,6 +1034,7 @@ struct MainWindowView: View {
             guard let parts = show?.split(separator: ",").map(String.init), let id = parts.first else { return }
             selection = id
             tab = parts.count > 1 ? parts[1] : "notes"
+            tabPicked = parts.count > 1
             if parts.count > 2 { view = parts[2] }
         }
     }
@@ -965,7 +1058,9 @@ struct MainWindowView: View {
                 }
             }
             .font(.system(size: 13))
-            .padding(.horizontal, 12).frame(height: 30)
+            .padding(.horizontal, 12).frame(height: 32)
+            .background(RoundedRectangle(cornerRadius: 9).fill(Color.white))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Palette.line, lineWidth: 1))
             .padding(.bottom, query.isEmpty || matches.isEmpty ? 6 : 0)
             if !query.isEmpty, !matches.isEmpty { matchBar }
 
@@ -987,8 +1082,9 @@ struct MainWindowView: View {
                                 Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
                                     .rotationEffect(.degrees(showOlder ? -90 : 0))
                             }
-                            .font(.system(size: 13)).foregroundStyle(Palette.secondary)
+                            .font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.secondary)
                             .padding(.horizontal, 12).padding(.vertical, 9)
+                            .background(RoundedRectangle(cornerRadius: 9).stroke(Palette.line, lineWidth: 1))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -1001,11 +1097,52 @@ struct MainWindowView: View {
                 }
             }
             .scrollIndicators(.never)
+            storageFooter
         }
         .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 14)
         .onChange(of: selection) { _, id in
             // A meeting picked from elsewhere (search, the notes window) shouldn't hide in a fold.
             if let id, let first = RecordList.groups(filtered).first, !first.sessions.contains(where: { $0.id == id }) { showOlder = true }
+        }
+    }
+
+    /// Where the records are: always on this Mac (a folder in Library nobody finds), and, with 存到文件夹,
+    /// as readable Markdown in a folder of the user's. One click opens either in Finder.
+    private var storageFooter: some View {
+        let exportOn = model.settings.exportOn && !model.settings.exportFolder.isEmpty
+        return VStack(alignment: .leading, spacing: 6) {
+            Divider().padding(.bottom, 4)
+            Button { NSWorkspace.shared.open(store.root) } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "internaldrive").font(.system(size: 12)).foregroundStyle(Palette.secondary)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("保存在这台 Mac 上").font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink)
+                        Text("录音和原始记录 · 在 Finder 中打开").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help(store.root.path)
+            Button {
+                if exportOn { NSWorkspace.shared.open(URL(fileURLWithPath: model.settings.exportFolder)) }
+                else { model.openSettings(.records) }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: exportOn ? "folder.fill" : "folder.badge.plus").font(.system(size: 12))
+                        .foregroundStyle(exportOn ? Palette.accent : Palette.secondary).frame(width: 18)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(exportOn ? URL(fileURLWithPath: model.settings.exportFolder).lastPathComponent : L("也存一份到文件夹"))
+                            .font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.ink).lineLimit(1)
+                        Text(exportOn ? L("每场会议一个 Markdown 文件 · 打开") : L("按日期整理的 Markdown，方便查找"))
+                            .font(.system(size: 11)).foregroundStyle(Palette.tertiary).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help(exportOn ? model.settings.exportFolder : L("设置 › 通用 › 存到文件夹"))
         }
     }
 
@@ -1030,42 +1167,52 @@ struct MainWindowView: View {
         .buttonStyle(.plain).help(help).accessibilityLabel(help)
     }
 
+    /// What kind of meeting a row is, at a glance: online (the Mac's sound), the room, both, an
+    /// imported file, or a recording without text yet; live, the breathing dot.
+    private func rowBadge(_ s: Session, selected: Bool, live: Bool) -> some View {
+        let (icon, help): (String, String) =
+            s.sourceFile != nil ? ("doc.text", L("导入的文件"))
+            : s.fromRecording && s.lines.isEmpty ? ("waveform", L("只有录音"))
+            : RecordList.heardBoth(s.lines) ? ("person.2.wave.2", L("电脑和会议室"))
+            : s.room == true ? ("mic", L("会议室"))
+            : ("video", L("线上会议"))
+        return ZStack {
+            RoundedRectangle(cornerRadius: 8).fill(selected ? Palette.accentPale : Palette.ground)
+            if live { BreathingDot(size: 7) } else {
+                Image(systemName: icon).font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(selected ? Palette.accent : Palette.secondary)
+            }
+        }
+        .frame(width: 30, height: 30)
+        .help(help)
+    }
+
     private func sessionRow(_ s: Session) -> some View {
         let selected = s.id == (selection ?? store.sessions.first?.id)
         let live = s.id == store.liveID
         return Button {
             selection = s.id
         } label: {
-            // Titles only: the time and length are on the page (and in the tooltip). Unpicked rows
-            // stay grey so the one being read stands out.
-            HStack(spacing: 8) {
-                if live { BreathingDot(size: 6) }
-                if s.sourceFile != nil {
-                    Image(systemName: "doc").font(.system(size: 11)).foregroundStyle(Palette.secondary)
-                } else if s.fromRecording, s.lines.isEmpty {
-                    Image(systemName: "waveform").font(.system(size: 11)).foregroundStyle(Palette.secondary)
-                        .help(L("只有录音"))
-                } else if RecordList.heardBoth(s.lines) {
-                    HStack(spacing: 2) {
-                        Image(systemName: "mic")
-                        Image(systemName: "display")
-                    }
-                    .font(.system(size: 10)).foregroundStyle(Palette.secondary)
-                    .help(L("电脑和会议室"))
-                } else if s.room == true {
-                    Image(systemName: "mic").font(.system(size: 11)).foregroundStyle(Palette.secondary)
-                        .help(L("会议室"))
+            // Unpicked rows stay grey so the one being read stands out.
+            HStack(spacing: 10) {
+                rowBadge(s, selected: selected, live: live)
+                // A time under each title: several 未命名会议 in a day are told apart by it.
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(RecordList.untitled(s) ? L("未命名会议") : RecordList.listTitle(s))
+                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected || live ? Palette.ink : Palette.secondary).lineLimit(1)
+                    // The time, then the language pair (the length when there is none): the row is narrow.
+                    Text(live ? L("正在记录") : [RecordList.when(s), RecordList.pair(s, short: true) ?? RecordList.length(s)].joined(separator: " · "))
+                        .font(.system(size: 11)).foregroundStyle(live ? Palette.accentInk : Palette.tertiary).lineLimit(1)
                 }
-                Text(RecordList.untitled(s) ? L("未命名会议") : RecordList.listTitle(s))
-                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected || live ? Palette.ink : Palette.secondary).lineLimit(1)
                 Spacer(minLength: 0)
                 if let status = importer.status(of: s) { Tag(rowTag(status), live: status == .running) }
             }
-            .padding(.horizontal, 12).padding(.vertical, 9)
-            .background(RoundedRectangle(cornerRadius: 8).fill(selected ? Color.white : Color.clear)
-                .shadow(color: selected ? Palette.ink.opacity(0.06) : .clear, radius: 1.5, y: 1))
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 9).fill(selected ? Color.white : hoveredRow == s.id ? Palette.ground : Color.clear)
+                .shadow(color: selected ? Palette.ink.opacity(0.07) : .clear, radius: 2, y: 1))
             .contentShape(Rectangle())
+            .onHover { hoveredRow = $0 ? s.id : (hoveredRow == s.id ? nil : hoveredRow) }
         }
         .help(live ? L("正在记录") : [RecordList.when(s), RecordList.length(s)].joined(separator: " · "))
         .buttonStyle(.plain)
@@ -1127,7 +1274,7 @@ struct MainWindowView: View {
                                  : s.fromRecording ? L("还没有文字记录") : L("这场会议没有记录到内容"))
                                 .font(.system(size: 13)).foregroundStyle(Palette.secondary)
                         }
-                } else if tab == "notes", importer.status(of: s) == nil {
+                } else if activeTab(s) == "notes" {
                     HStack(spacing: 0) {
                         SessionNotesView(model: model, engine: model.notes, ling: model.ling, session: s,
                                          header: AnyView(header(s)), bar: { toTop in AnyView(pinnedBar(s, column: 600, inset: 44, toTop: toTop)) }) { t in
@@ -1221,43 +1368,48 @@ struct MainWindowView: View {
         HStack(alignment: .center, spacing: 22) {
             tabs(s)
             Spacer()
-            tools(s)
+            // Icons and words where they fit, icons alone (named on hover) where they don't.
+            ViewThatFits(in: .horizontal) { tools(s); tools(s, compact: true) }
         }
     }
 
     /// Notes wait until an imported file is transcribed to the end.
-    private func activeTab(_ s: Session) -> String { importer.status(of: s) != nil ? "transcript" : tab }
+    /// Without an AI service nothing writes notes: a meeting opens on its transcript, which is what
+    /// there is to read, instead of an empty 纪要 asking for a key.
+    private func activeTab(_ s: Session) -> String {
+        if importer.status(of: s) != nil { return "transcript" }
+        if !tabPicked, s.notes == nil, !model.ling.hasKey { return "transcript" }
+        return tab
+    }
 
     private func tabs(_ s: Session) -> some View {
         let importing = importer.status(of: s) != nil
         let active = activeTab(s)
-        return HStack(alignment: .center, spacing: 22) {
+        // One control with two halves: which page you read is a choice, not two links.
+        return HStack(alignment: .center, spacing: 2) {
             tabButton(L("纪要"), id: "notes", active: active, badge: importing ? L("转完后生成") : nil).disabled(importing)
             tabButton(L("文字记录"), id: "transcript", active: active, count: s.lines.count)
         }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Palette.ground))
     }
 
     /// The transcript's language choice (or 原话 beside the notes) and 导出….
-    private func tools(_ s: Session) -> some View {
+    private func tools(_ s: Session, compact: Bool = false) -> some View {
         let active = activeTab(s)
-        return HStack(alignment: .center, spacing: 22) {
+        return HStack(alignment: .center, spacing: 8) {
             if active == "transcript" {
                 Segments(options: [("both", L("双语")), ("src", L("原文")), ("dst", L("译文"))], value: view) { view = $0 }
             } else if wideEnough, !s.lines.isEmpty {
                 Button { withAnimation(.easeOut(duration: 0.2)) { showQuotes.toggle() } } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sidebar.right").font(.system(size: 12))
-                        Text("原话").font(.system(size: 13))
-                    }
-                    .foregroundStyle(showQuotes ? Palette.ink : Palette.secondary)
-                    .contentShape(Rectangle())
+                    ToolChip(icon: "sidebar.right", title: L("原话"), on: showQuotes, compact: compact)
                 }
                 .buttonStyle(.plain)
                 .help(showQuotes ? L("收起原话") : L("在纪要旁显示原话"))
             }
             // Not while the meeting is still going, nor before an import has its text.
             Button { sharing = s } label: {
-                Text("分享…").font(.system(size: 13)).foregroundStyle(Palette.secondary)
+                ToolChip(icon: "square.and.arrow.up", title: L("分享…"), compact: compact)
             }
             .buttonStyle(.plain)
             .disabled((s.lines.isEmpty && (s.notes?.isEmpty ?? true)) || store.liveID == s.id || importer.status(of: s) != nil)
@@ -1268,7 +1420,7 @@ struct MainWindowView: View {
                         Button(lang.name) { importer.retry(s.id, lang: lang) }
                     }
                 } label: {
-                    Text("重新转写").font(.system(size: 13)).foregroundStyle(Palette.secondary)
+                    ToolChip(icon: "arrow.clockwise", title: L("重新转写"), compact: compact)
                 }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                 .help(L("用保存的录音重新识别，替换现在的文字记录和纪要；旧记录会先备份"))
@@ -1282,7 +1434,7 @@ struct MainWindowView: View {
                 Divider()
                 Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([store.folder(s.id)]) }
             } label: {
-                Text("导出…").font(.system(size: 13)).foregroundStyle(Palette.secondary)
+                ToolChip(icon: "square.and.arrow.down", title: L("导出…"), compact: compact)
             }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .disabled(s.lines.isEmpty)
@@ -1291,16 +1443,22 @@ struct MainWindowView: View {
 
     private func tabButton(_ title: String, id: String, active: String, count: Int? = nil, badge: String? = nil) -> some View {
         let on = active == id
-        return Button { tab = id } label: {
-            HStack(spacing: 5) {
-                Text(title).font(.system(size: 13, weight: on ? .semibold : .regular))
+        return Button { tab = id; tabPicked = true } label: {
+            HStack(spacing: 6) {
+                Text(title).font(.system(size: 13, weight: on ? .semibold : .medium))
                     .foregroundStyle(on ? Palette.ink : Palette.secondary)
-                if let count { Text("\(count)").font(.system(size: 12).monospacedDigit()).foregroundStyle(Palette.secondary) }
+                if let count {
+                    Text("\(count)").font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(on ? Palette.ink : Palette.secondary)
+                        .padding(.horizontal, 6).frame(height: 18)
+                        .background(Capsule().fill(on ? Palette.ground : Palette.line))
+                }
                 if let badge { Tag(badge) }
             }
             .fixedSize()
-            .padding(.bottom, 6)
-            .overlay(alignment: .bottom) { Rectangle().fill(on ? Palette.ink : .clear).frame(height: 2) }
+            .padding(.horizontal, 14).frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.white : .clear)
+                .shadow(color: on ? Palette.ink.opacity(0.08) : .clear, radius: 2, y: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1323,7 +1481,7 @@ struct MainWindowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Rectangle().fill(Self.hairline).frame(width: 1, height: 14)
             tabs(s).padding(.top, 6)
-            tools(s)
+            ViewThatFits(in: .horizontal) { tools(s); tools(s, compact: true) }
         }
         .frame(maxWidth: column)
         .padding(.horizontal, inset).frame(height: 44)
@@ -1979,5 +2137,31 @@ final class WordClick {
         guard let content = e.window?.contentView,
               let hit = content.hitTest(content.convert(e.locationInWindow, from: nil)) else { return false }
         return hit is NSText || String(describing: type(of: hit)).contains("TextField")
+    }
+}
+
+/// A meeting's action (原话, 分享…, 重新转写, 导出…): icon and word in a hairline pill, filled
+/// while hovered or on. The label of a Button or a Menu.
+struct ToolChip: View {
+    let icon: String
+    let title: String
+    var on = false
+    /// Icon only, the word on hover: where the bar has no room for words.
+    var compact = false
+    @State private var hover = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 11, weight: .semibold))
+            if !compact { Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1) }
+        }
+        .foregroundStyle(on || hover ? Palette.ink : Palette.secondary)
+        .padding(.horizontal, 10).frame(height: 28)
+        .background(RoundedRectangle(cornerRadius: 8).fill(on ? Palette.ground : hover ? Palette.ground.opacity(0.7) : .clear))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.line, lineWidth: 1))
+        .contentShape(Rectangle())
+        .fixedSize()
+        .help(title)
+        .onHover { hover = $0 }
     }
 }

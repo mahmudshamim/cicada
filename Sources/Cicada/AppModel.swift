@@ -23,6 +23,17 @@ final class AppModel: ObservableObject {
     /// 电脑和会议室: the microphone side, its own engine (language, pauses, model), as Feishu keeps the
     /// online and the room streams apart instead of mixing them into one track.
     lazy var roomListen = ListenEngine(settings: settings, role: .room)
+    /// 读出译文: the other side's translated lines, read aloud on the default output.
+    let readAloud = ReadAloud()
+    /// 实时语音翻译: the other side interpreted speech to speech (Gemini Live), played by `readAloud`.
+    let live = LiveInterpreter()
+    /// The talk key's 实时语音翻译: its own session, so your sentence never waits behind theirs.
+    let speakLive = LiveInterpreter()
+    private var speakLiveTurns = 0
+    /// Why 实时语音翻译 isn't working, for the panel; nil while it is (or is off).
+    @Published private(set) var liveProblem: String?
+    /// The original's level while 读出译文 lowers it (the tap replays the Mac's sound at it).
+    let replayLevel = ReplayLevel()
     /// Debug (`roomEcho:on|off|bypass`, `roomGate:off`), next meeting. By default the room is heard
     /// through the echo-cancelling unit with its processing off (`bypass`): the plain mic's sound and
     /// the gate, as `RoomMic` (processing on let no echo through but lost most of what people at the
@@ -77,6 +88,8 @@ final class AppModel: ObservableObject {
     private var endTimesOverride: (silence: Double, countdown: Double, grace: Double)?
     @Published var status = L("准备就绪")
     @Published private(set) var summary = ""
+    /// This meeting has a line: until then the panel says nothing is being kept yet.
+    @Published private(set) var liveHasLines = false
     @Published private(set) var installed: Set<String> = []
     @Published private(set) var candidates: [Lang] = []
     /// 听不出: the languages offered while "auto" can't tell (empty when it can).
@@ -148,6 +161,9 @@ final class AppModel: ObservableObject {
     @Published var mainShow: String?
     /// Hold right ⌥ is chosen but "输入监控" isn't allowed yet.
     @Published var talkNeedsPermission = false
+    /// The talk key was tapped: listening stays on until the next tap.
+    @Published private(set) var talkLatched = false
+    private var talkLatch = TalkLatch()
     /// Google translation unreachable, and whether sentences go untranslated (`TranslationService.health`).
     @Published var translationHealth = TranslationHealth()
     @Published var toggleKeyTaken = false
@@ -183,6 +199,9 @@ final class AppModel: ObservableObject {
     @Published var speakerUndo: SpeakerUndo?
     private var speakerSetting: AnyCancellable?
     private var speakerMemorySetting: AnyCancellable?
+    private var readAloudSetting: AnyCancellable?
+    private var originalVoiceSetting: AnyCancellable?
+    private var liveSettings: [AnyCancellable] = []
     private var handsFreeSetting: AnyCancellable?
     /// 开始听时打开麦克风 already opened it for this meeting's call.
     private var micAutoOpened = false
@@ -282,14 +301,77 @@ final class AppModel: ObservableObject {
             }
         speakerSetting = settings.$speakerVoices.sink { [weak self] on in
             TranscriptExport.voices = on
-            self?.listen.router.setVoiceCapture(on)
+            self?.listen.router.setVoiceCapture(on || self?.listen.wantsSpeech == true)
             self?.roomListen.router.setVoiceCapture(on)
         }
         speakers.profiles = settings.speakerMemory ? profiles : nil
         speakerMemorySetting = settings.$speakerMemory.sink { [weak self] on in
             self?.speakers.profiles = on ? self?.profiles : nil
         }
-        listen.onTranslated = { [weak self] segID, text in self?.translated(segID, text) }
+        listen.onTranslated = { [weak self] segID, text in
+            self?.translated(segID, text)
+            self?.readAloudLine(segID, text)
+        }
+        readAloud.chosenVoice = { [weak self] language in
+            guard let id = self?.settings.speakVoices[VoiceCatalog.key(for: language)], id.hasPrefix("system:") else { return nil }
+            return String(id.dropFirst("system:".count))
+        }
+        readAloud.aiVoice = { [weak self] language in
+            guard let self, self.ling.speaks, let voice = VoiceCatalog.remote(for: language).first,
+                  case .stream(let make) = self.voiceRoute(id: voice.id, language: language) else { return nil }
+            return make
+        }
+        readAloud.prefersAI = { [weak self] in self?.settings.readAloudVoice == "ai" }
+        live.onAudio = { [weak self] pcm in
+            self?.liveProblem = nil
+            self?.readAloud.playLive(pcm)
+        }
+        live.onTurn = { heard, said in contentLog("LIVE \(heard) => \(said)") }
+        live.onProblem = { [weak self] message in self?.liveProblem = message }
+        listen.onSpeech = { [weak self] id, samples, source in self?.liveSentence(id, samples, source) }
+        speak.liveInterpret = { [weak self] wav, from, to in self?.liveSpeech(wav, from: from, to: to) }
+        speak.onPressBegan = { [weak self] from, to in self?.livePressBegan(from: from, to: to) }
+        speak.onPressReleased = { [weak self] in if self?.pressLive != nil { self?.speakLive.endTurn() } }
+        speak.onPressCancelled = { [weak self] in
+            guard let self else { return }
+            if let p = self.pressPieces {
+                self.pressPieces = nil
+                p.closed = true
+                p.cont.finish()
+            }
+            guard self.pressLive != nil else { return }
+            self.pressLive = nil
+            self.speakLive.cancelTurn()
+        }
+        speak.onPressDone = { [weak self] in self?.piecesPressDone() }
+        // On the mic's queue: hop to the main actor, where the turn lives.
+        speak.pressAudioSink = { [weak self] pcm in
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                guard let self else { return }
+                if let p = self.pressPieces, !p.done { self.pieceAudio(p, pcm) }
+                else if self.pressLive != nil { self.speakLive.stream(pcm) }
+            } }
+        }
+        // Whatever decides whether it runs: the switch, 读出译文, the AI service, 会议室.
+        let reapply: (Any) -> Void = { [weak self] _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.applyLive() } }
+        }
+        liveSettings = [settings.$liveVoice.sink(receiveValue: reapply), settings.$readAloud.sink(receiveValue: reapply),
+                        settings.$aiProvider.sink(receiveValue: reapply), settings.$listenSource.sink(receiveValue: reapply)]
+        readAloud.speed = { [weak self] in Float(self?.settings.readAloudSpeed ?? 1) }
+        readAloud.onSpeaking = { [weak self] on in
+            guard let self else { return }
+            self.replayLevel.target = !on ? 1 : self.settings.originalVoice == "mute" ? 0 : 0.2
+        }
+        listen.replay = replaysOriginal ? replayLevel : nil
+        readAloudSetting = settings.$readAloud.sink { [weak self] on in
+            if !on { self?.readAloud.stop() }
+            // @Published tells before the value lands.
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.applyReplay() } }
+        }
+        originalVoiceSetting = settings.$originalVoice.sink { [weak self] _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.applyReplay() } }
+        }
         roomListen.onTranslated = { [weak self] segID, text in self?.translated(segID, text) }
         listen.onRefined = { [weak self] segID, text in self?.refined(segID, text) }
         roomListen.onRefined = { [weak self] segID, text in self?.refined(segID, text) }
@@ -308,6 +390,13 @@ final class AppModel: ObservableObject {
             await self?.listen.translate(text, source: from, target: to, kind: .speak, trace: TranslateTrace())
         }
         ling.onCall = { [weak self] in self?.diagnostics.record($0) }
+        // A custom service saved without a model (Gemini's address and key): start with one it lists.
+        ling.onDefaultModel = { [weak self] pick in
+            guard let self, (self.settings.aiModels["custom"] ?? "").isEmpty else { return }
+            self.settings.aiModels["custom"] = pick
+            self.applyAIService()
+            Task { await self.ling.check() }
+        }
         ling.proxyHint = { await ProxyProbe.hint() }
         ling.localNetworkProbe = { await LocalNetworkProbe.denied($0) }
         watchNetwork()
@@ -387,6 +476,13 @@ final class AppModel: ObservableObject {
         speak.onLive = { [weak self] phase, src, dst in
             guard let self else { return }
             self.muteRoomWhileSpeaking(phase)
+            // Listening ended without the second tap (hands-free, a cancel, the limit): start afresh.
+            if phase != .listening, self.talkLatch.latched {
+                self.talkLatch.reset()
+                self.talkLatched = false
+            }
+            // Hearing a translation while you talk only gets in your way (and the mic hears it on speakers).
+            self.readAloud.setPaused(phase == .listening)
             self.speakPhase = phase
             // A 试一句 rehearsal shows in its own sheet: no notes window, caption or subtitle bar.
             if self.speakTester.busy { return }
@@ -419,18 +515,23 @@ final class AppModel: ObservableObject {
             self?.recordSaid(src, dst, from: from, to: to, secondsAgo: ago)
         }
 
+        // Held, it speaks until let go; tapped, it stays on until the next tap (`TalkLatch`).
         let began: () -> Void = { [weak self] in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.speak.pressBegan() } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.talkKeyDown() } }
         }
         let ended: () -> Void = { [weak self] in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.speak.pressEnded() } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.talkKeyUp() } }
         }
         talkCombo.onDown = began
         talkCombo.onUp = ended
         talkRight.onDown = began
         talkRight.onUp = ended
         talkRight.onCancel = { [weak self] in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.speak.pressCancelled() } }
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                self?.talkLatch.reset()
+                self?.talkLatched = false
+                self?.speak.pressCancelled()
+            } }
         }
         overlay.onMic = { [weak self] in MainActor.assumeIsolated { guard let self else { return }; self.setMic(!self.micOn) } }
         overlay.onCollapsed = { [weak self] in
@@ -497,12 +598,19 @@ final class AppModel: ObservableObject {
     }
 
     func launch() async {
+        // Every language this Mac's recognizer can hear, not only the built-in list.
+        let heard = await Recognition.supportedLocales()
+        if !heard.isEmpty {
+            UserDefaults.standard.set(heard, forKey: "heardLocales")
+            let added = addHeardLanguages(heard)
+            if !added.isEmpty { debugLog("languages: added \(added.map(\.locale).joined(separator: ","))") }
+        }
         await listen.refreshInstalledLocales()
         refresh()
         // Listening starts by itself at launch: never with the microphone open. 会议室 is chosen
         // for the meeting at hand, not kept for the next login.
         if settings.hearsRoom { settings.listenSource = "system" }
-        start()
+        if settings.listenAtLaunch { start() } else { debugLog("launch: waiting for the switch (listenAtLaunch off)") }
         if settings.speakEnabled { enableSpeaking(true) }
     }
 
@@ -560,10 +668,12 @@ final class AppModel: ObservableObject {
 
     // MARK: System microphone
 
-    /// Switching the system mic only helps when there is a call to speak into.
+    /// Switching the system mic only helps when there is a call to speak into: while a meeting is
+    /// being listened to. Outside one every other app (a voice note, another call) needs the real
+    /// mic, and got the virtual mic's silence whenever Cicada was open.
     var wantsSystemMic: Bool {
         // 只听会议室: no call, and the talk key only says it's for online meetings.
-        settings.speakEnabled && settings.autoSystemMic && !settings.listensToRoom && virtualMic != nil
+        settings.speakEnabled && settings.autoSystemMic && !settings.listensToRoom && virtualMic != nil && listen.isRunning
     }
 
     func refreshSystemMic() {
@@ -742,6 +852,7 @@ final class AppModel: ObservableObject {
             debugLog("mic auto-on: user started listening")
         }
         let session = store.begin()
+        liveHasLines = false
         diagnostics.begin()
         speakers.reset()
         lineForSegment = [:]
@@ -785,6 +896,7 @@ final class AppModel: ObservableObject {
         } else {
             store.end()
         }
+        if settings.speakEnabled { applySystemMic() }
         refresh()
     }
 
@@ -796,6 +908,9 @@ final class AppModel: ObservableObject {
         diagnostics.end()
         stopRoomSide()
         listen.stop()
+        readAloud.stop()
+        live.stop()
+        speakLive.stop()
         listen.router.setRecording(nil)
         roomListen.router.setRecording(nil)
         speak.setRecording(nil)
@@ -810,6 +925,8 @@ final class AppModel: ObservableObject {
         notes.finish()
         if let ended { folderExport.ended(ended) }
         overlay.hide()
+        // The meeting is over: the real mic back for every other app.
+        if settings.speakEnabled { applySystemMic() }
         refresh()
         updates.notifyIfDue()  // held while the meeting was on
     }
@@ -1014,7 +1131,7 @@ final class AppModel: ObservableObject {
         settings.listenSource = value
         if listen.isRunning && settings.hearsRoom { store.markLiveInRoom() }
         // The main engine changes only between the Mac and the room alone; "both" adds the room side.
-        if wasRoomOnly != settings.listensToRoom { listen.listenSourceChanged() }
+        if wasRoomOnly != settings.listensToRoom { listen.replay = replaysOriginal ? replayLevel : nil; listen.listenSourceChanged() }
         if listen.isRunning {
             if settings.hearsBoth { startRoomSide() } else { stopRoomSide() }
         } else if on {
@@ -1697,6 +1814,310 @@ final class AppModel: ObservableObject {
         engine.showFixed(seg, text: line.shown)
     }
 
+    /// 实时语音翻译 runs: switched on, with 读出译文, Gemini as the AI service with a key, and the Mac's
+    /// sound (in 会议室 the mic would hear the interpreter).
+    var liveActive: Bool {
+        settings.liveVoice && settings.readAloud && settings.provider.id == .gemini && ling.hasKey && !settings.listensToRoom
+    }
+
+    /// 实时语音翻译 can be switched on: Gemini is the AI service and has a key.
+    var liveAvailable: Bool { settings.provider.id == .gemini && ling.hasKey }
+
+    private func applyLive() {
+        let on = liveActive
+        listen.wantsSpeech = on
+        if !on { live.stop(); liveProblem = nil }
+        if !(settings.liveVoice && liveAvailable) { speakLive.stop() }
+        objectWillChange.send()
+    }
+
+    /// One press's live reply: its audio held until the model's own words show it speaks the
+    /// other side's language, then handed on as `liveInterpret`'s stream once the checks pass.
+    private final class PressLive {
+        let from: String, to: String, pressed = Date()
+        var held = Data()
+        var verified = false, failed = false, finished = false, recorded = false
+        var heard = "", said = ""
+        var cont: AsyncThrowingStream<Data, Error>.Continuation?
+        init(from: String, to: String) { self.from = from; self.to = to }
+    }
+    private var pressLive: PressLive?
+
+    private func liveConfig(from: String, to: String) -> LiveInterpreter.Config? {
+        guard settings.liveVoice, liveAvailable, let key = ling.key else { return nil }
+        return .init(key: key, model: UserDefaults.standard.string(forKey: "liveModel") ?? "gemini-3.1-flash-live-preview",
+                     source: TranslationService.englishName(from), target: TranslationService.englishName(to))
+    }
+
+    /// The talk key went down: open the live turn now and send the press as it is said.
+    private func livePressBegan(from: String, to: String) {
+        pressPieces = nil
+        guard let config = liveConfig(from: from, to: to) else { pressLive = nil; return }
+        if settings.liveCutAtPauses {
+            pressLive = nil
+            let p = PressPieces(from: from, to: to, config: config)
+            pressPieces = p
+            bindPieces(p)
+            speakLive.warm(config)
+            return
+        }
+        let p = PressLive(from: from, to: to)
+        pressLive = p
+        bindSpeakLive(p)
+        speakLive.beginTurn(config: config)
+    }
+
+    private func bindSpeakLive(_ p: PressLive) {
+        speakLive.onIdle = nil
+        @MainActor func drop(_ why: String) {
+            guard !p.failed, !p.finished else { return }
+            p.failed = true
+            debugLog("speak: live reply dropped (\(why))")
+            speakLive.cancelTurn()
+            p.cont?.finish(throwing: LingClient.Failure.parse)
+        }
+        @MainActor func release(_ said: String) -> Bool {
+            if p.verified { return true }
+            guard LiveInterpreter.looksTranslated(said, into: p.to) else { return false }
+            p.verified = true
+            if let cont = p.cont { cont.yield(p.held); p.held = Data() }
+            return true
+        }
+        speakLive.onAudio = { chunk in
+            guard !p.failed else { return }
+            if p.verified, let cont = p.cont { cont.yield(chunk) } else { p.held.append(chunk) }
+        }
+        speakLive.onSaid = { said in
+            // Eight letters say which language it is speaking (the check is by script).
+            guard !p.failed, !p.verified, said.filter(\.isLetter).count >= 8 else { return }
+            if !release(said) { drop("not in \(p.to)") }
+        }
+        speakLive.onTurn = { [weak self] heard, said in
+            guard !p.failed else { return }
+            guard release(said) else { drop("not in \(p.to)"); return }
+            p.finished = true
+            p.heard = heard.trimmingCharacters(in: .whitespaces)
+            p.said = said.trimmingCharacters(in: .whitespaces)
+            if p.cont != nil { self?.liveFinish(p) }
+        }
+        speakLive.onProblem = { _ in drop("session problem") }
+    }
+
+    /// The reply went out in full: end the stream and put the line in the record.
+    private func liveFinish(_ p: PressLive) {
+        p.cont?.finish()
+        guard !p.recorded else { return }
+        p.recorded = true
+        contentLog("SPEAK LIVE [\(p.from)→\(p.to)] \(p.heard) => \(p.said)")
+        recordSaid(p.heard, p.said, from: p.from, to: p.to, secondsAgo: Date().timeIntervalSince(p.pressed))
+    }
+
+    /// After the press passed the checks: its live reply as a stream (the turn opened when the key
+    /// went down, or, for a press that didn't stream, the whole press sent now). Nothing reaches
+    /// the call before the model's own words show it is speaking `to`; a reply in any other
+    /// language (your own words back) is dropped and the sentence goes the usual way.
+    private func liveSpeech(_ wav: Data, from: String, to: String) -> AsyncThrowingStream<Data, Error>? {
+        // 停顿就说出去, nothing out before the key came up: its pieces' replies, as they come.
+        if let pieces = pressPieces, pieces.from == from, pieces.to == to, !pieces.handedOff {
+            pressPieces = nil
+            pieces.handedOff = true
+            return pieces.stream
+        }
+        let p: PressLive
+        if let open = pressLive, open.from == from, open.to == to {
+            p = open
+        } else {
+            guard let config = liveConfig(from: from, to: to), wav.count > 44 + 16000 else { return nil }
+            p = PressLive(from: from, to: to)
+            pressLive = p
+            bindSpeakLive(p)
+            speakLiveTurns += 1
+            speakLive.add(id: speakLiveTurns, pcm: Data(wav.dropFirst(44)), config: config)
+        }
+        pressLive = nil
+        // The builder runs at once, here on the main actor, where every callback comes too.
+        return AsyncThrowingStream { [weak self] cont in MainActor.assumeIsolated {
+            guard let self else { cont.finish(); return }
+            if p.failed { cont.finish(throwing: LingClient.Failure.parse); return }
+            p.cont = cont
+            if p.verified { cont.yield(p.held); p.held = Data() }
+            if p.finished { self.liveFinish(p); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                MainActor.assumeIsolated {
+                    guard !p.verified, !p.failed else { return }
+                    p.failed = true
+                    debugLog("speak: live reply dropped (no reply in 10 s)")
+                    self.speakLive.cancelTurn()
+                    cont.finish(throwing: LingClient.Failure.parse)
+                }
+            }
+        } }
+    }
+
+    /// 停顿就说出去: one press cut at each pause. Each piece goes to the model as it ends and its
+    /// reply into the call while you go on; a reply not in the other side's language is dropped
+    /// (that piece goes unsaid, never your own words). Nothing out at all: the stream throws, and
+    /// the press goes the usual way.
+    private final class PressPieces {
+        let from: String, to: String, config: LiveInterpreter.Config, pressed = Date()
+        var cutter = PauseCutter()
+        var done = false, played = false, closed = false, handedOff = false
+        var heard: [String] = [], said: [String] = []
+        /// The reply being heard now.
+        var verified = false, failed = false, held = Data()
+        let stream: AsyncThrowingStream<Data, Error>
+        let cont: AsyncThrowingStream<Data, Error>.Continuation
+        init(from: String, to: String, config: LiveInterpreter.Config) {
+            self.from = from; self.to = to; self.config = config
+            (stream, cont) = AsyncThrowingStream.makeStream(of: Data.self)
+        }
+    }
+    private var pressPieces: PressPieces?
+
+    private func bindPieces(_ p: PressPieces) {
+        speakLive.onAudio = { [weak self] chunk in
+            guard let self, !p.closed, !p.failed else { return }
+            if p.verified { self.pieceYield(p, chunk) } else { p.held.append(chunk) }
+        }
+        speakLive.onSaid = { [weak self] said in
+            // Eight letters say which language it is speaking (the check is by script).
+            guard let self, !p.closed, !p.verified, !p.failed, said.filter(\.isLetter).count >= 8 else { return }
+            self.pieceCheck(p, said)
+        }
+        speakLive.onTurn = { [weak self] heard, said in
+            guard let self, !p.closed else { return }
+            if !p.verified, !p.failed { self.pieceCheck(p, said) }
+            if p.verified {
+                p.heard.append(heard.trimmingCharacters(in: .whitespaces))
+                p.said.append(said.trimmingCharacters(in: .whitespaces))
+            }
+            p.verified = false
+            p.failed = false
+            p.held = Data()
+        }
+        speakLive.onIdle = { [weak self] in if p.done { self?.closePieces(p) } }
+        speakLive.onProblem = { [weak self] _ in
+            debugLog("speak: live session problem, the press's pieces end")
+            self?.closePieces(p)
+        }
+    }
+
+    private func pieceAudio(_ p: PressPieces, _ pcm: Data) {
+        let cut = p.cutter.feed(pcm)
+        speakLive.pieceAudio(pcm, open: cut || p.cutter.voiced >= 0.3, config: p.config)
+        if cut { sendPiece(p) }
+    }
+
+    private func sendPiece(_ p: PressPieces) {
+        speakLiveTurns += 1
+        debugLog("live: piece \(speakLiveTurns) ends\(p.done ? " (the last)" : " at a pause")")
+        speakLive.pieceEnd(id: speakLiveTurns)
+    }
+
+    private func pieceCheck(_ p: PressPieces, _ said: String) {
+        if LiveInterpreter.looksTranslated(said, into: p.to) {
+            p.verified = true
+            let held = p.held
+            p.held = Data()
+            pieceYield(p, held)
+        } else {
+            p.failed = true
+            p.held = Data()
+            debugLog("speak: a piece's live reply dropped (not in \(p.to))")
+        }
+    }
+
+    private func pieceYield(_ p: PressPieces, _ chunk: Data) {
+        p.played = true
+        p.cont.yield(chunk)
+        // Still held: into the call now. Let go already: `liveSpeech` hands it on.
+        if !p.handedOff, speak.playDuringPress(p.stream) {
+            p.handedOff = true
+            if pressPieces === p, p.done { pressPieces = nil }
+        }
+    }
+
+    /// The press's mic closed: what was said since the last pause is the last piece.
+    private func piecesPressDone() {
+        guard let p = pressPieces, !p.done else { return }
+        p.done = true
+        if p.cutter.voiced >= 0.3 { sendPiece(p) } else { speakLive.pieceDrop() }
+        if p.handedOff { pressPieces = nil }
+        if speakLive.idle { closePieces(p); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            MainActor.assumeIsolated {
+                guard !p.closed else { return }
+                debugLog("speak: live pieces unanswered for 20 s, ended")
+                self?.closePieces(p)
+            }
+        }
+    }
+
+    private func closePieces(_ p: PressPieces) {
+        guard !p.closed else { return }
+        p.closed = true
+        guard p.played else { p.cont.finish(throwing: LingClient.Failure.parse); return }
+        p.cont.finish()
+        let heard = p.heard.joined(separator: " "), said = p.said.joined(separator: " ")
+        contentLog("SPEAK LIVE [\(p.from)→\(p.to)] \(heard) => \(said)")
+        recordSaid(heard, said, from: p.from, to: p.to, secondsAgo: Date().timeIntervalSince(p.pressed))
+    }
+
+    /// A sentence Cicada cut from the Mac's sound, to interpret speech to speech.
+    private func liveSentence(_ id: Int, _ samples: [Float], _ source: String) {
+        guard liveActive, listen.isRunning, let key = ling.key else { return }
+        let fixed: String? = if case .fixed(let l) = settings.sourceMode { l.code } else { nil }
+        let from = fixed ?? (source == "auto" ? nil : source)
+        live.add(id: id, samples: samples, config: .init(
+            key: key, model: UserDefaults.standard.string(forKey: "liveModel") ?? "gemini-3.1-flash-live-preview",
+            source: from.map(TranslationService.englishName), target: TranslationService.englishName(listen.resolvedTarget)))
+    }
+
+    /// A voice can read `code`: the Mac's own, or the AI service's when it has voices.
+    func canReadAloud(_ code: String) -> Bool {
+        ReadAloud.hasVoice(for: code) || (ling.speaks && !VoiceCatalog.remote(for: code).isEmpty)
+    }
+
+    func talkKeyDown() {
+        switch talkLatch.down() {
+        case .begin: speak.pressBegan()
+        case .end: speak.pressEnded()
+        case .none: break
+        }
+        talkLatched = talkLatch.latched
+    }
+
+    func talkKeyUp() {
+        let action = talkLatch.up()
+        // Only a press that started listening latches: one ignored (not set up) leaves nothing on.
+        if talkLatch.latched, speak.phase != .listening { talkLatch.reset() }
+        talkLatched = talkLatch.latched
+        if action == .end { speak.pressEnded() }
+        if talkLatched { debugLog("speak: tapped, listening until the next tap") }
+    }
+
+    /// The tap mutes and replays the Mac's sound only while it can be lowered under a reading.
+    private var replaysOriginal: Bool {
+        settings.readAloud && settings.originalVoice != "keep" && !settings.listensToRoom
+    }
+
+    /// 读出译文 or 原声 changed: the tap starts again with (or without) the replay.
+    private func applyReplay() {
+        let want = replaysOriginal
+        guard want != (listen.replay != nil) else { return }
+        listen.replay = want ? replayLevel : nil
+        replayLevel.target = 1
+        listen.reconnectAudio()
+    }
+
+    /// Only what the Mac plays: in 会议室 the mic would hear the reading and translate it again.
+    private func readAloudLine(_ segID: Int, _ text: String) {
+        // 实时语音翻译 speaks these itself, from the audio.
+        guard settings.readAloud, !liveActive, !settings.listensToRoom, segID < ListenEngine.roomIDs else { return }
+        let original = listen.segmentText(segID)
+        readAloud.add(id: segID, original: original, translation: text, language: listen.resolvedTarget)
+    }
+
     private func translated(_ segID: Int, _ text: String) {
         if let t = recentMeetingSegs[segID] { recentMeeting.append(.init(text: text, start: t.start, end: t.end)) }
         if heldJoin?.seg.id == segID { heldJoin?.translation = text }
@@ -1851,6 +2272,7 @@ final class AppModel: ObservableObject {
         lineCounter += 1
         let id = "h\(lineCounter)-\(seg.id)"
         lineForSegment[seg.id] = id
+        if !liveHasLines { liveHasLines = true }
         store.append(TranscriptLine(id: id, t: t, speaker: "them", src: seg.text, dst: translation ?? seg.translation,
                                     srcLang: seg.sourceCode, dstLang: listen.resolvedTarget,
                                     // 会议室 alone too: a meeting switched to it from 电脑和会议室
@@ -2400,6 +2822,35 @@ final class AppModel: ObservableObject {
             if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: p[1]))
             }
+        case "pillRender":
+            // pillRender:<png>: the main window's toolbar (the listening pill and the language chip).
+            let r = ImageRenderer(content: HStack(spacing: 10) {
+                ListenPill(model: self, store: store).frame(width: nil)
+                LanguageChip(model: self, settings: settings)
+            }.padding(12).background(Color.white))
+            r.scale = 2
+            if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: arg))
+            }
+        case "languageChipRender":
+            // languageChipRender:<png>: the main window's language chip and the choices it opens.
+            let chip = LanguageChip(model: self, settings: settings)
+            let r = ImageRenderer(content: VStack(spacing: 12) { chip; chip.choices }.padding(12).background(Color.white))
+            r.scale = 2
+            if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: arg))
+            }
+        case "choiceRender":
+            // choiceRender:<png>[,<search>]: the language dropdown (ChoicePopover), as the panel opens it.
+            let p = arg.split(separator: ",", maxSplits: 1).map(String.init)
+            guard let path = p.first else { break }
+            let options = [("auto", L("自动识别"))] + sourceLanguages.map { ($0.locale, $0.name) }
+            let r = ImageRenderer(content: ChoicePopover(sections: [(nil, options)], current: settings.speakFromLang.name,
+                                                         query: p.count > 1 ? p[1] : "", scrolls: false) { _ in }.background(Color.white))
+            r.scale = 2
+            if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+            }
         case "peopleShow":
             // 设置 › 通用 › 人员库 in a window of its own, for `screencapture -l` (winall): a sheet a
             // synthetic click can't reach.
@@ -2498,8 +2949,8 @@ final class AppModel: ObservableObject {
         // handsFree:on|off: 不用按键, as the setting.
         case "handsFree": settings.speakHandsFree = arg != "off"
         case "handsFreeDump": speak.setHandsFreeDump(arg.isEmpty ? nil : arg)
-        case "talkDown": speak.pressBegan()
-        case "talkUp": speak.pressEnded()
+        case "talkDown": talkKeyDown()
+        case "talkUp": talkKeyUp()
         // stall:<seconds> blocks the main thread, to check the watchdog samples it.
         case "stall": Thread.sleep(forTimeInterval: Double(arg) ?? 3)
         case "speakVP": speak.echoCancel = arg != "off"
@@ -2562,6 +3013,18 @@ final class AppModel: ObservableObject {
         case "overlayToggle": overlay.toggleManual()
         case "pillClick": showLiveDisplay()
         case "overlayAuto": setOverlayAuto(arg != "off")
+        case "readAloud": settings.readAloud = arg != "off"
+        case "liveVoice": settings.liveVoice = arg != "off"
+        // liveCutAtPauses:on|off: 停顿就说出去, as the setting.
+        case "liveCutAtPauses": settings.liveCutAtPauses = arg != "off"
+        case "originalVoice": if ["keep", "lower", "mute"].contains(arg) { settings.originalVoice = arg }
+        case "readAloudVoice": if ["mac", "ai"].contains(arg) { settings.readAloudVoice = arg }
+        case "readAloudSpeed": if let v = Double(arg), (1...1.5).contains(v) { settings.readAloudSpeed = v }
+        case "replayState":
+            // 读出译文 lowering the original: is the Mac's sound replayed, and how loud, since last asked.
+            let p = replayLevel.takePeaks()
+            func db(_ v: Float) -> String { v > 0 ? String(format: "%.0f dBFS", 20 * log10(v)) : "silent" }
+            debugLog("replay: \(listen.replay == nil ? "off" : "on") gain=\(String(format: "%.2f", p.gain)) target=\(String(format: "%.2f", replayLevel.target)) in=\(db(p.input)) out=\(db(p.output))")
         case "hideAfter": settings.overlayHideAfter = Double(arg) ?? 4
         case "frame":
             debugLog("overlay frame=\(overlay.barFrame) font=\(overlay.currentFontSize)")
@@ -2885,8 +3348,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         if w == onboardingWindow { model.notesWindow.avoid(nil) }
         if w == onboardingWindow, !model.relaunching {
             model.sample.stop()
-            UserDefaults.standard.set(true, forKey: "onboarded")
-            // Done (or 稍后): land on the records window rather than nothing but the menu bar icon.
+            // Closed before 开始使用: not set up yet, so the next launch opens the guide again
+            // (only finishing it marks it done). Meanwhile land on the records window rather than
+            // nothing but the menu bar icon.
             if mainWindow?.isVisible != true {
                 DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.showMainWindow() } }
             }

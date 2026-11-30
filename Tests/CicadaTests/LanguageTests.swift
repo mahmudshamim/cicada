@@ -81,7 +81,12 @@ import Testing
     @Test func speakLocaleComesFromMyLanguage() {
         #expect(speakLocale(forLanguage: "zh-TW") == "zh-CN")
         #expect(speakLocale(forLanguage: "ja") == "ja-JP")
-        #expect(speakLocale(forLanguage: "it") == "en-US")
+        // A language no recognizer here hears (Swahili) falls back to English.
+        #expect(speakLocale(forLanguage: "sw") == "en-US")
+        // Bengali is heard on the device (SpeechTranscriber bn-IN) and translated by Google.
+        #expect(speakLocale(forLanguage: "bn") == "bn-IN")
+        #expect(translationCode(forSystemLanguage: "bn-BD") == "bn")
+        #expect(targetName("bn") == "বাংলা")
     }
 
     @Test func likelyLanguagesPutLastThenSystemThenEnglish() {
@@ -92,7 +97,7 @@ import Testing
         #expect(locales(likelySourceLanguages(last: nil, systemLanguages: ["zh-Hant-TW", "en-US"])) == ["zh-CN", "en-US"])
         #expect(locales(likelySourceLanguages(last: "ja-JP", systemLanguages: ["fr-FR", "en-GB"])) == ["ja-JP", "fr-FR", "en-US"])
         // Languages with no speech model are skipped; English is always there.
-        #expect(locales(likelySourceLanguages(last: "xx", systemLanguages: ["it-IT"])) == ["en-US"])
+        #expect(locales(likelySourceLanguages(last: "xx", systemLanguages: ["sw-KE"])) == ["en-US"])
     }
 
     @Test func autoStartsInTheMacLanguageNotEnglish() {
@@ -108,5 +113,23 @@ import Testing
         // Only English installed: English is the only thing it can start.
         #expect(initialSourceLanguage(candidates: [en], last: nil,
                                       systemLanguages: ["zh-Hans-CN"]) == en)
+    }
+}
+
+@Suite struct HeardLanguageTests {
+    /// The recognizer's own list adds what the built-in one lacks, one locale per language, named in
+    /// its own language, and each becomes a translation target. Known languages keep their entry.
+    @Test func recognizerLanguagesAreAddedOncePerLanguage() {
+        let core = sourceLanguages.prefix(9).map { $0 }
+        let out = withHeardLanguages(["en_US", "en_GB", "bn_IN", "it_CH", "it_IT", "hi_IN", "zh_TW", "yue_CN", "mul_IN"],
+                                     sources: core, targets: targetLanguages)
+        #expect(out.added.map(\.locale) == ["it-IT", "hi-IN", "yue-CN"])
+        #expect(out.added.map(\.code) == ["it", "hi", "yue"])
+        #expect(out.added[0].name == "Italiano")
+        #expect(out.sources.prefix(9).map(\.code) == core.map(\.code))
+        #expect(out.targets.first { $0.code == "hi" }?.name == "हिन्दी")
+        // A second launch adds nothing.
+        #expect(withHeardLanguages(["it_IT", "hi_IN"], sources: out.sources, targets: out.targets).added.isEmpty)
+        #expect(joiner(for: "yue") == "")
     }
 }
